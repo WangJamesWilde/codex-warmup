@@ -51,6 +51,15 @@ class Preinput(unittest.TestCase):
         self.sender.assert_not_called()
         self.assertEqual(rules(self.store)[0]['remaining_runs'], 1)
 
+    def test_restart_projection_without_completion_keeps_intent_and_explains_skip(self):
+        self.save()
+        self.turn.update(status='interrupted',completedAt=None,error=None)
+        self.send()
+        self.sender.assert_not_called()
+        r=rules(self.store)[0]
+        self.assertEqual(r['remaining_runs'],1)
+        self.assertEqual(self.store.get('resume_diagnostics')[r['id']]['reason'],'turn_completion_unrecorded')
+
     def test_busy_approval_input_wait_and_archived_are_not_sent(self):
         self.save(); self.completed()
         for status in ({'type':'active'}, {'type':'idle','activeFlags':['waitingOnApproval']},

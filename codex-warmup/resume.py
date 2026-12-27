@@ -69,7 +69,13 @@ def save_rule(store, data, rpc_factory=Rpc):
     limit = run_limit(data)
     old_rule = next((r for r in rules(store) if r['thread_id'] == thread_id and r['account'] == store.get('bound_account')), None)
     trigger = data.get('trigger', (old_rule or {}).get('trigger', 'quota_stop'))
-    if trigger not in ('quota_stop', 'after_recovery'):
+    checkpoint_for = data.get('checkpoint_for')
+    if trigger == 'night_guard' and limit != 1:
+        raise ValueError('Night guard tracks one specific turn only')
+    if checkpoint_for is not None and (trigger != 'after_recovery' or limit != 1
+            or type(data.get('expected_revision')) is not int or not data.get('enabled', True)):
+        raise ValueError('Checkpoint requires a one-shot preinput and a revision')
+    if trigger not in ('quota_stop', 'after_recovery', 'night_guard'):
         raise ValueError('Unknown recovery trigger')
     anchor = None
     with rpc_factory(store.root / 'empty-workspace') as rpc:
@@ -77,9 +83,10 @@ def save_rule(store, data, rpc_factory=Rpc):
         if snap.get('auth') != 'chatgpt' or snap['account'] != store.get('bound_account'):
             raise ValueError('Account changed; rule not saved')
         thread = rpc.call('thread/read', {'threadId': thread_id, 'includeTurns': False}).get('thread') or {}
-        if trigger == 'after_recovery':
+        if trigger in ('after_recovery', 'night_guard'):
             anchor = capture_anchor(rpc, thread_id)
-    if thread.get('ephemeral') or thread.get('parentThreadId') or not thread.get('model'):
+    if (thread.get('id') != thread_id or thread.get('archived') or thread.get('ephemeral')
+            or thread.get('parentThreadId') or not thread.get('model')):
         raise ValueError('Only existing main chats with a known model can be selected')
     title = thread.get('name') or '未命名对话'
     now = int(time.time())
@@ -90,7 +97,17 @@ def save_rule(store, data, rpc_factory=Rpc):
         if 'expected_revision' in data and data['expected_revision'] != (old[1] if old else 0):
             db.execute('ROLLBACK')
             return {'conflict': True, 'message_sent': False}
-        if not old and db.execute('SELECT COUNT(*) FROM resume_rules').fetchone()[0] >= 20:
+        if checkpoint_for is not None:
+            guard = db.execute("""SELECT 1 FROM resume_rules r JOIN resume_intents i ON r.id=i.rule_id
+                WHERE r.account=? AND r.thread_id=? AND r.enabled=1 AND r.id=? AND r.revision=?
+                AND i.trigger='night_guard' AND i.anchor_turn_id=? AND r.remaining_runs=1""",
+                (snap['account'], thread_id, checkpoint_for, data['expected_revision'], anchor)).fetchone()
+            if not guard or not store.get('enabled'):
+                db.execute('ROLLBACK')
+                return {'conflict': True, 'message_sent': False}
+        if data.get('enabled', True) and db.execute(
+                'SELECT COUNT(*) FROM resume_rules WHERE enabled=1 AND account=? AND id!=?',
+                (snap['account'], old[0] if old else '')).fetchone()[0] >= 20:
             db.execute('ROLLBACK')
             raise ValueError('At most 20 rules')
         rid, revision = (old[0], old[1] + 1) if old else (str(uuid.uuid4()), 1)
@@ -101,7 +118,7 @@ def save_rule(store, data, rpc_factory=Rpc):
         db.execute('INSERT OR REPLACE INTO resume_intents VALUES (?,?,?)', (rid, trigger, anchor))
         db.execute('COMMIT')
     store.event('resume_rule_saved', title)
-    return {'rules': rules(store), 'message_sent': False}
+    return {'rules': [r for r in rules(store) if r['account'] == store.get('bound_account')], 'message_sent': False}
 
 
 def remove_rule(store, rid):
@@ -111,7 +128,7 @@ def remove_rule(store, rid):
         setup(db)
         db.execute('DELETE FROM resume_rules WHERE id=?', (rid,))
         db.execute('DELETE FROM resume_intents WHERE rule_id=?', (rid,))
-    return {'rules': rules(store), 'message_sent': False}
+    return {'rules': [r for r in rules(store) if r['account'] == store.get('bound_account')], 'message_sent': False}
 
 
 def set_rule_enabled(store, data, rpc_factory=Rpc):
@@ -134,9 +151,10 @@ def set_rule_enabled(store, data, rpc_factory=Rpc):
             if snap.get('auth') != 'chatgpt' or snap.get('account') != account:
                 raise ValueError('Account changed; rule not enabled')
             thread = rpc.call('thread/read', {'threadId': thread_id, 'includeTurns': False}).get('thread') or {}
-            if (old_intent or {}).get('trigger') == 'after_recovery':
+            if (old_intent or {}).get('trigger') in ('after_recovery', 'night_guard'):
                 anchor = capture_anchor(rpc, thread_id)
-        if thread.get('ephemeral') or thread.get('parentThreadId') or not thread.get('model'):
+        if (thread.get('id') != thread_id or thread.get('archived') or thread.get('ephemeral')
+            or thread.get('parentThreadId') or not thread.get('model')):
             raise ValueError('Only existing main chats with a known model can be selected')
         title = thread.get('name') or '未命名对话'
     now = int(time.time())
@@ -148,6 +166,10 @@ def set_rule_enabled(store, data, rpc_factory=Rpc):
         if (old[3] if old else 0) != expected:
             db.execute('ROLLBACK')
             return {'conflict': True, 'message_sent': False}
+        if enabled and db.execute("SELECT count(*) FROM resume_rules WHERE enabled=1 AND account=? AND id!=?",
+                                 (account, old[0] if old else '')).fetchone()[0] >= 20:
+            db.execute('ROLLBACK')
+            raise ValueError('At most 20 enabled rules')
         if old:
             if enabled and old[2]:
                 db.execute('COMMIT')
@@ -164,7 +186,7 @@ def set_rule_enabled(store, data, rpc_factory=Rpc):
                 db.execute('UPDATE resume_rules SET enabled=0,revision=revision+1 WHERE id=?', (old[0],))
             title = title or old[1]
         elif enabled:
-            if db.execute('SELECT COUNT(*) FROM resume_rules').fetchone()[0] >= 20:
+            if db.execute('SELECT COUNT(*) FROM resume_rules WHERE enabled=1 AND account=?', (account,)).fetchone()[0] >= 20:
                 db.execute('ROLLBACK')
                 raise ValueError('At most 20 rules')
             db.execute('INSERT INTO resume_rules VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -189,6 +211,9 @@ def set_rule_mode(store, data):
         if not old or old[1] != expected:
             db.execute('ROLLBACK')
             return {'conflict': True, 'message_sent': False}
+        if limit != 1 and db.execute("SELECT 1 FROM resume_intents WHERE rule_id=? AND trigger='night_guard'", (rid,)).fetchone():
+            db.execute('ROLLBACK')
+            raise ValueError('Night guard is single use')
         if old[0] != store.get('bound_account'):
             db.execute('ROLLBACK')
             raise ValueError('Account binding does not match this rule')
@@ -200,17 +225,20 @@ def set_rule_mode(store, data):
 
 
 def observed_recovery(snap, previous, next_reset, now):
-    from engine import valid
-    if not valid(snap, now) or snap.get('blocked'):
-        return None
-    if any(snap[k]['usedPercent'] >= 99.5 for k in ('primary', 'secondary')):
+    from engine import valid, can_use, window_keys
+    if not can_use(snap, now):
         return None
     if not previous or not valid(previous, previous.get('at', now)) or previous.get('account') != snap['account']:
         return None
+    if window_keys(previous) != window_keys(snap):
+        return None
     old, new = previous['primary'], snap['primary']
-    was_blocked = previous.get('blocked') or old.get('usedPercent', 0) >= 99.5 or (previous.get('secondary') or {}).get('usedPercent', 0) >= 99.5
+    was_blocked = (previous.get('blocked') and not previous.get('permission_unknown')) or old.get('usedPercent', 0) >= 99.5 or (previous.get('secondary') or {}).get('usedPercent', 0) >= 99.5
     changed = old.get('resetsAt') != new['resetsAt']
-    if was_blocked or (changed and (new['usedPercent'] < old.get('usedPercent', 0) or old.get('resetsAt', now + 1) <= now)):
+    before, after = previous.get('secondary') or old, snap.get('secondary') or new
+    weekly_rolled = (before['resetsAt'] != after['resetsAt']
+                     and after['usedPercent'] < before['usedPercent'])
+    if weekly_rolled or was_blocked or (changed and (new['usedPercent'] < old.get('usedPercent', 0) or old.get('resetsAt', now + 1) <= now)):
         return {'at': now, 'reset': new['resetsAt'], 'account': snap['account']}
     if next_reset and next_reset <= now and new['resetsAt'] > now:
         return {'at': now, 'reset': new['resetsAt'], 'account': snap['account']}
@@ -219,7 +247,9 @@ def observed_recovery(snap, previous, next_reset, now):
 
 def quota_stop(rpc, thread_id, recovery_at):
     thread = rpc.call('thread/read', {'threadId': thread_id, 'includeTurns': False}).get('thread') or {}
-    if (thread.get('status') or {}).get('type') not in ('idle', 'notLoaded'):
+    status = thread.get('status') or {}
+    if (thread.get('id') != thread_id or status.get('type') not in ('idle', 'notLoaded') or status.get('activeFlags')
+            or thread.get('archived') or thread.get('ephemeral') or thread.get('parentThreadId')):
         return None, 'chat_busy_or_unknown'
     page = rpc.call('thread/turns/list', {'threadId': thread_id, 'limit': 1, 'sortDirection': 'desc'})
     turns = page.get('data') or []
@@ -251,18 +281,27 @@ def capture_anchor(rpc, thread_id):
 
 
 def resume_candidate(rpc, rule, recovery_at):
-    if rule.get('trigger', 'quota_stop') == 'quota_stop':
-        return quota_stop(rpc, rule['thread_id'], recovery_at)
+    if rule.get('trigger', 'quota_stop') in ('quota_stop', 'night_guard'):
+        tid, reason = quota_stop(rpc, rule['thread_id'], recovery_at)
+        if tid and rule.get('anchor_turn_id') and rule['anchor_turn_id'] != tid:
+            return None, 'preinput_anchor_changed'
+        return tid, reason
     if rule.get('trigger') != 'after_recovery':
         return None, 'rule_trigger_unknown'
     thread = rpc.call('thread/read', {'threadId': rule['thread_id'], 'includeTurns': False}).get('thread') or {}
     status = thread.get('status') or {}
-    if status.get('type') not in ('idle', 'notLoaded') or status.get('activeFlags') or thread.get('archived'):
+    if (thread.get('id') != rule['thread_id'] or thread.get('ephemeral') or thread.get('parentThreadId')
+            or status.get('type') not in ('idle', 'notLoaded') or status.get('activeFlags') or thread.get('archived')):
         return None, 'chat_busy_or_unknown'
     page = rpc.call('thread/turns/list', {'threadId': rule['thread_id'], 'limit': 1, 'sortDirection': 'desc'})
     turn = (page.get('data') or [{}])[0]
-    if not turn.get('id') or not thread.get('model') or type(turn.get('completedAt')) is not int:
+    if not turn.get('id') or not thread.get('model'):
         return None, 'chat_metadata_unknown'
+    if type(turn.get('completedAt')) is not int:
+        # Separate app-server readers can see an interrupted projection after
+        # desktop exit, even while the original has not persisted a terminal event.
+        # Neither a zero quota nor an old anchor authorizes inventing that event.
+        return None, 'turn_completion_unrecorded'
     if turn['completedAt'] > recovery_at:
         return None, 'chat_progressed_after_recovery'
     # A one-shot preinput belongs to the exact turn the user selected. New
@@ -329,6 +368,32 @@ def reconcile_bridge(store, bridge, now):
                        (encoded, rule_id, result['rule_revision']))
 
 
+def observe_followup(store, rpc, snap, now):
+    """Read a bounded metadata receipt. Never retry or attribute a manual turn to us."""
+    if not store.get('enabled') or snap.get('account') != store.get('bound_account'):
+        return
+    checked = 0
+    for rule in reversed(rules(store)):
+        result = rule.get('last_result') or {}
+        if (rule['account'] != snap['account'] or result.get('state') != 'queued'
+                or not result.get('sent_for_turn') or result.get('followup_observed')
+                or not 1 <= now - result['at'] <= 900):
+            continue
+        if checked >= 5:
+            break
+        checked += 1
+        try:
+            tid = rule['thread_id']
+            thread = rpc.call('thread/read', {'threadId': tid, 'includeTurns': False}).get('thread') or {}
+            if thread.get('id') != tid or thread.get('archived'):
+                continue
+            last = capture_anchor(rpc, tid)
+        except (RuntimeError, TimeoutError, OSError, ValueError, KeyError, TypeError):
+            continue
+        if last != result['sent_for_turn']:
+            note_rule(store, rule, {**result, 'followup_observed': True, 'observed_at': now})
+
+
 def dispatch(store, rpc, snap, now, sender=None, is_desktop_running=None, bridge_factory=None):
     sender = sender or queue_message
     is_desktop_running = is_desktop_running or desktop_running
@@ -347,8 +412,8 @@ def dispatch(store, rpc, snap, now, sender=None, is_desktop_running=None, bridge
     if not is_desktop_running():
         note_skip(store, selected, 'desktop_not_running', now)
         return
-    from engine import valid
-    if not valid(snap, now) or snap.get('blocked') or any(snap[k]['usedPercent'] >= 99.5 for k in ('primary', 'secondary')):
+    from engine import can_use
+    if not can_use(snap, now):
         note_skip(store, selected, 'quota_unavailable', now)
         return
     for rule in selected:
@@ -356,7 +421,11 @@ def dispatch(store, rpc, snap, now, sender=None, is_desktop_running=None, bridge
             return
         if not rule['enabled'] or rule['account'] != snap['account'] or rule['armed_at'] >= recovery['at']:
             continue
-        turn_id, reason = resume_candidate(rpc, rule, recovery['at'])
+        try:
+            turn_id, reason = resume_candidate(rpc, rule, recovery['at'])
+        except (RuntimeError, TimeoutError, OSError, ValueError, TypeError, KeyError):
+            note_skip(store, [rule], 'chat_metadata_unknown', now)
+            continue
         if not turn_id:
             note_skip(store, [rule], reason, now)
             continue
@@ -381,6 +450,22 @@ def dispatch(store, rpc, snap, now, sender=None, is_desktop_running=None, bridge
                 note_rule(store, rule, {'at': now, 'state': 'bridge_' + route['status'], 'queued': False,
                                        'bridge_result': route})
                 continue
+        # A failed metadata read cannot have transmitted a message. Do these
+        # potentially slow operations before the atomic no-retry boundary.
+        try:
+            fresh_id, fresh_reason = resume_candidate(rpc, rule, recovery['at'])
+            fresh = rpc.snapshot()
+        except (RuntimeError, TimeoutError, OSError, ValueError, TypeError, KeyError):
+            note_skip(store, [rule], 'recheck_unavailable', now)
+            continue
+        if fresh_id != turn_id or fresh_reason != reason:
+            note_skip(store, [rule], 'cancelled_state_changed', now)
+            continue
+        if not (fresh.get('account') == snap['account'] == store.get('bound_account')
+                and can_use(fresh, max(now, fresh.get('at') or 0))
+                and store.get('enabled', False) and (not bridge or store.get('recovery_bridge') == bridge.config)):
+            note_skip(store, [rule], 'quota_unavailable', now)
+            continue
         attempt_id = str(uuid.uuid4())
         reserved = {'at': now, 'state': 'reserved_no_retry', 'attempt_id': attempt_id,
                     'rule_revision': rule['revision'], 'queued': False}
@@ -408,25 +493,16 @@ def dispatch(store, rpc, snap, now, sender=None, is_desktop_running=None, bridge
                            (int(current[2] > 1), rule['id']))
             db.execute('COMMIT')
         try:
-            fresh_id, fresh_reason = resume_candidate(rpc, rule, recovery['at'])
-            if fresh_id != turn_id or fresh_reason != reason or not store.get('enabled', False):
+            with store.db() as db:
+                current = db.execute('SELECT revision FROM resume_rules WHERE id=?', (rule['id'],)).fetchone()
+            if (current != (rule['revision'],) or not store.get('enabled', False)
+                    or store.get('bound_account') != snap['account']
+                    or (bridge and store.get('recovery_bridge') != bridge.config)):
                 result = {'at': now, 'state': 'cancelled_state_changed', 'queued': False}
+            elif route['status'] == 'collaboration':
+                result = {**reserved, **receipt(bridge.resume(rule, turn_id, attempt_id, recovery['at'], route))}
             else:
-                fresh = rpc.snapshot()
-                safe = (fresh.get('account') == snap['account'] and fresh.get('account') == store.get('bound_account')
-                        and valid(fresh, fresh.get('at', now)) and not fresh.get('blocked')
-                        and all(fresh[k]['usedPercent'] < 99.5 for k in ('primary', 'secondary')))
-                with store.db() as db:
-                    current = db.execute('SELECT revision FROM resume_rules WHERE id=?', (rule['id'],)).fetchone()
-                safe = (safe and current == (rule['revision'],) and store.get('enabled', False)
-                        and (not bridge or store.get('recovery_bridge') == bridge.config))
-                if not safe:
-                    result = {'at': now, 'state': 'cancelled_state_changed', 'queued': False}
-                else:
-                    if route['status'] == 'collaboration':
-                        result = {**reserved, **receipt(bridge.resume(rule, turn_id, attempt_id, recovery['at'], route))}
-                    else:
-                        result = {'at': now, **sender(rule['thread_id'], rule['message'])}
+                result = {'at': now, 'sent_for_turn': turn_id, **sender(rule['thread_id'], rule['message'])}
         except BridgeError as exc:
             result = {**reserved, 'state': 'bridge_unknown', 'bridge_error': exc.code,
                       'bridge_result': exc.result, 'execution_confirmed': False}

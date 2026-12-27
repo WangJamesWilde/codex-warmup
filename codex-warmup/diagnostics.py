@@ -7,6 +7,33 @@ import os
 import time
 
 
+def public_error(exc, operation):
+    """Only fixed messages and bounded diagnostic codes may reach the panel."""
+    labels = {'warmup_refresh': '刷新额度', 'warmup_status': '读取后台状态',
+              'warmup_manage': '打开管理页', 'warmup_enable': '启用后台',
+              'warmup_pause': '暂停后台', 'warmup_chats': '读取对话列表'}
+    code, message = 'operation_failed', '操作未完成，请查看后台诊断。'
+    if hasattr(exc, 'rpc_method'):
+        code, message = 'metadata_failed', 'Codex 元数据接口暂不可用，可以稍后重试。'
+    elif isinstance(exc, TimeoutError):
+        code, message = 'timeout', '本地接口响应超时，尚未确认操作结果。'
+    elif isinstance(exc, OSError):
+        code, message = 'local_io_failed', '本地文件或进程操作失败，请查看系统错误码。'
+    elif isinstance(exc, ValueError):
+        code, message = 'invalid_request', '参数或授权检查未通过，请重新核对操作。'
+    elif str(exc) == 'Requested gpt-5.6-luna is not available; no fallback':
+        code, message = 'model_unavailable', '预热模型 GPT-5.6 Luna 暂不可用，未自动换模型。'
+    elif str(exc) == 'Cannot enable: verified ChatGPT five-hour/weekly quota unavailable':
+        code, message = 'quota_unavailable', '未取得有效的订阅额度信息，后台未启用。'
+    detail = failure(exc, 'tool')
+    result = {'operation': operation, 'code': code,
+              'message': labels.get(operation, '操作') + '：' + message}
+    for key in ('method', 'rpc_code', 'winerror', 'errno'):
+        if key in detail:
+            result[key] = detail[key]
+    return result
+
+
 def failure(exc, stage):
     value = {'at': int(time.time()), 'pid': os.getpid(), 'stage': stage, 'type': type(exc).__name__}
     for key in ('winerror', 'errno', 'rpc_code'):
@@ -79,4 +106,6 @@ def health(store, now=None):
     return {'state': state, 'process_alive': alive, 'heartbeat_age_seconds': round(age, 1) if age is not None else None,
             'last_launch': launch or None, 'last_start': store.get('worker_last_start'),
             'last_exit': store.get('worker_last_exit'), 'last_error': store.get('worker_last_error'),
+            'last_tool_error': store.get('tool_last_error'), 'last_control': store.get('tool_last_control'),
+            'supervisor': store.get('worker_supervision'),
             'log_path': str(store.root / 'diagnostics.jsonl')}

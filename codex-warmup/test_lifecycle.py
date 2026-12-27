@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -49,7 +50,7 @@ class Lifecycle(unittest.TestCase):
             reply = self.handshake()
         popen.assert_called_once()
         self.assertEqual([row['id'] for row in reply], [1, 2])
-        self.assertEqual(len(reply[1]['result']['tools']), 11)
+        self.assertEqual(len(reply[1]['result']['tools']), 12)
         self.assertEqual(before, {key: self.store.get(key) for key in before})
         self.assertEqual(self.store.get('worker_last_launch')['worker_pid'], 456)
         with self.store.db() as db:
@@ -160,11 +161,108 @@ class Lifecycle(unittest.TestCase):
         recover.assert_not_called()
         self.assertEqual(self.store.get('snapshot'), before)
 
+    def test_supervisor_keeps_health_checking_then_stops_on_connection_close(self):
+        checked = threading.Event()
+        supervisor = server.WorkerSupervisor(self.store, interval=.01)
+        with patch('server.recover_worker', side_effect=lambda *a, **k: (checked.set() or {'already_running': True})) as recover:
+            supervisor.start(); supervisor.start()
+            self.assertTrue(checked.wait(1))
+            supervisor.close(); supervisor.thread.join(1)
+            count = recover.call_count
+            time.sleep(.02)
+            self.assertEqual(recover.call_count, count)
+            self.assertEqual(recover.call_args.kwargs, {'trigger': 'health_check'})
+        self.assertFalse(supervisor.thread.is_alive())
+
+    def test_health_check_respects_pause_then_can_recover_confirmed_dead_worker(self):
+        supervisor = server.WorkerSupervisor(self.store)
+        with patch('server.time.time', return_value=NOW), patch('server.process_alive', return_value=False), patch('server.subprocess.Popen') as popen:
+            self.store.put('enabled', False)
+            self.assertEqual(supervisor.check(), {'not_started': 'paused'})
+            popen.assert_not_called()
+            self.store.put('enabled', True)
+            popen.return_value.pid = 456
+            self.assertEqual(supervisor.check(), {'started_pid': 456})
+        self.assertEqual(self.store.get('worker_supervision')['version'], server.VERSION)
+
     def test_unreadable_state_does_not_break_mcp_discovery(self):
         with patch.object(self.store, 'get', side_effect=OSError('private data')):
             reply = self.handshake()
         self.assertEqual([row['id'] for row in reply], [1, 2])
         self.assertNotIn('private', (self.store.root / 'diagnostics.jsonl').read_text(encoding='utf-8'))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process lifecycle')
+    def test_same_live_supervisor_recovers_fixture_without_reloading_mcp(self):
+        self.store.put('worker', None)
+        with self.store.db() as db: db.execute('DELETE FROM leases')
+        children = []
+        original = subprocess.Popen
+        def spawn(*args, **kwargs):
+            proc = original(*args, **kwargs)
+            children.append(proc)
+            return proc
+        def wait_healthy(previous=None):
+            deadline = time.monotonic()+8
+            while time.monotonic()<deadline:
+                state = self.store.get('worker') or {}
+                if state.get('pid') and state['pid'] != previous and state.get('state') == 'lifecycle_fixture_only':
+                    return state['pid']
+                time.sleep(.03)
+            self.fail('fixture health not observed')
+        supervisor = server.WorkerSupervisor(self.store, interval=.03)
+        try:
+            with patch('server.worker_script', return_value=Path(__file__).parent/'fixtures/no-model-worker.py'), patch('server.subprocess.Popen', side_effect=spawn):
+                server.recover_worker(self.store)
+                first = wait_healthy()
+                supervisor.start()
+                children[0].kill(); children[0].wait(5)
+                second = wait_healthy(first)
+                self.assertNotEqual(first, second)
+                self.assertEqual(len(children), 2)
+                self.store.put('enabled', False)
+                children[1].wait(5)
+                time.sleep(.1)
+                self.assertEqual(len(children), 2)
+                self.assertEqual(rules(self.store), [])
+                with self.store.db() as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM actions').fetchone()[0], 0)
+        finally:
+            supervisor.close()
+            if supervisor.thread: supervisor.thread.join(1)
+            self.store.put('enabled', False)
+            for child in children:
+                if child.poll() is None: child.kill()
+                child.wait(5)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process lifecycle')
+    def test_worker_survives_parent_kill_on_close_job_without_model(self):
+        from diagnostics import process_alive
+        self.store.put('worker',None)
+        with self.store.db() as db: db.execute('DELETE FROM leases')
+        parent = subprocess.Popen([server.sys.executable,'-B',str(Path(__file__).parent/'fixtures/job-parent.py'),str(self.store.root)],
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,creationflags=subprocess.CREATE_NO_WINDOW)
+        worker_pid = None
+        try:
+            line = parent.stdout.readline().strip()
+            self.assertTrue(line.isdigit(), 'Isolated job fixture did not launch')
+            worker_pid = int(line)
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline and (self.store.get('worker') or {}).get('pid')!=worker_pid:
+                time.sleep(.03)
+            self.assertEqual((self.store.get('worker') or {}).get('pid'),worker_pid)
+            parent.kill(); parent.wait(timeout=5)
+            time.sleep(.2)
+            self.assertTrue(process_alive(worker_pid))
+            self.assertEqual(health(self.store)['state'],'healthy')
+            self.assertEqual(rules(self.store),[])
+        finally:
+            self.store.put('enabled',False)
+            if parent.poll() is None: parent.kill(); parent.wait(timeout=5)
+            if worker_pid:
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline and process_alive(worker_pid): time.sleep(.05)
+                if process_alive(worker_pid): subprocess.run(['taskkill','/PID',str(worker_pid),'/F'],capture_output=True)
+            parent.stdout.close(); parent.stderr.close()
 
     @unittest.skipUnless(os.name == 'nt', 'Windows process lifecycle')
     def test_real_fixture_crash_then_mcp_reload_recovers_once_without_any_model(self):

@@ -1,5 +1,22 @@
 {
   "hooks": {
+    "PostModelRequest": [{
+      "hooks": [{
+        "type": "command",
+        "command": "python -B \"${PLUGIN_ROOT}/hooks/quota-failure.py\"",
+        "timeout": 3,
+        "statusMessage": "Recording failed request for quota recovery"
+      }]
+    }],
+    "UserPromptSubmit": [{
+      "hooks": [{
+        "type": "command",
+        "command": "python -B \"${PLUGIN_ROOT}/hooks/low-quota.py\"",
+        "timeout": 3,
+        "additionalContextLimit": 500,
+        "statusMessage": "Checking low-quota reminder"
+      }]
+    }],
     "PostToolUse": [{
       "hooks": [{
         "type": "command",

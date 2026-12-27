@@ -1,5 +1,13 @@
 async page => {
   const frame=page.frameLocator('#app');
+  await page.evaluate(()=>{window.state.low_quota_warning={enabled:false,threshold:5};});
+  await frame.locator('#refresh').click();
+  await frame.locator('#auto-resume-toggle').getByText('开启额度耗尽自动续聊',{exact:true}).waitFor();
+  await frame.locator('#auto-resume-toggle').click();
+  await frame.locator('#auto-resume-toggle').getByText('关闭额度耗尽自动续聊',{exact:true}).waitFor();
+  if((await page.evaluate(()=>window.state.auto_quota_resume.enabled))!==true)throw Error('Auto recovery was not saved');
+  await frame.locator('#auto-resume-toggle').click();
+  if((await page.evaluate(()=>window.state.auto_quota_resume.enabled))!==false)throw Error('Auto recovery did not disable');
   await frame.locator('#enabled').getByText('运行中',{exact:true}).waitFor({timeout:10000});
   await frame.locator('#warning-toggle').getByText('开启低额度提醒',{exact:true}).waitFor();
   await frame.locator('#warning-toggle').click();
@@ -11,7 +19,9 @@ async page => {
   await frame.locator('.quick-row button').click();
   await frame.locator('.quick-row button[aria-pressed=true]').waitFor();
   const first=await page.evaluate(()=>window.state.selected_chats[0]);
-  if(first.message!=='继续'||first.repeat!==false)throw Error('Quick-add must default to continue/single');
+  if(first.trigger!=='night_guard'||first.message!=='继续'||first.repeat!==false||first.run_limit!==1)throw Error('Quick-add must default to continue/single');
+  await frame.locator('#rules').getByText('夜间续聊 · 本轮额度中断才续，允许对话补写进度',{exact:true}).waitFor();
+  if(!await frame.locator('#rules select').isDisabled())throw Error('Night must be single use');
   await frame.locator('.quick-row button').click();
   await frame.locator('.quick-row button[aria-pressed=false]').waitFor();
   if((await page.evaluate(()=>window.state.selected_chats.length))!==1)throw Error('Cancellation deleted the rule');
@@ -51,6 +61,8 @@ async page => {
   await frame.locator('#add-rule').click();
   await frame.locator('#chat-select option').nth(1).waitFor({state:'attached'});
   await frame.locator('#chat-select').selectOption('019e3130-0000-7000-8000-000000000001');
+  if((await frame.locator('#rule-trigger').inputValue())!=='night_guard')throw Error('Night must be first');
+  await frame.locator('#rule-trigger').selectOption('after_recovery');
   await frame.locator('#rule-message').fill('从上一个检查点继续');
   await frame.locator('#save-rule').click();
   await frame.locator('#rules .rule').waitFor();

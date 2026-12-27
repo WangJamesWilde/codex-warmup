@@ -6,7 +6,8 @@ import path from 'node:path';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.resolve(here, '../codex-warmup/ui');
 const compiled = await build({
-  stdin: {contents: await readFile(path.join(ui, 'app.js'), 'utf8'), resolveDir: here, loader: 'js'},
+  stdin: {contents: await readFile(path.join(ui, 'app.js'), 'utf8'), resolveDir: ui, loader: 'js'},
+  nodePaths: [path.join(here,'node_modules')],
   bundle: true, write: false, outfile: 'app.js', format: 'iife', minify: true,
   legalComments: 'inline', target: 'es2022', metafile: true,
 });

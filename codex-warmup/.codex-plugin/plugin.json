@@ -1,9 +1,9 @@
 {
-  "name": "codex-warmup", "version": "0.6.0",
-  "description": "Local quota-window warm-up and status controls.",
+  "name": "codex-warmup", "version": "0.6.6",
+  "description": "Resume selected Codex conversations after quota recovery. Optional local reminders and warm-up.",
   "requires_local_executor": true,
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
   "mcpServers": "./.mcp.json",
-  "interface": {"displayName": "Codex 预热", "shortDescription": "额度恢复后预热，可随时暂停", "category": "Productivity", "capabilities": ["Interactive"]}
+  "interface": {"displayName": "Codex 夜间续聊", "shortDescription": "额度恢复后接回原对话，支持单次续聊和低额度提醒", "category": "Productivity", "capabilities": ["Interactive"], "defaultPrompt": "查看额度和夜间续聊状态"}
 }

@@ -145,7 +145,7 @@ class Resume(unittest.TestCase):
             run.return_value.returncode=0; run.return_value.stdout='Queued message example for thread example.'
             self.assertTrue(queue_message(THREAD, '自定义消息')['queued'])
         args=run.call_args.args[0]
-        self.assertEqual(args[1:], ['queue','--thread',THREAD,'--message','自定义消息'])
+        self.assertEqual(args[1:], ['queue','--resume','--thread',THREAD,'--message','自定义消息'])
         self.assertNotIn('--model', args)
 
     def test_tick_dispatches_recovery_even_when_another_chat_used_window(self):

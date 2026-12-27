@@ -203,10 +203,17 @@ class Durable(unittest.TestCase):
         # Discovery must not opt this subprocess fixture into real background work.
         self.store.put('enabled', False)
         root = Path(__file__).parent
+        # The portable manifest and native manifest must request the same
+        # hooks. Validate the installed asset, not just the source version.
         manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertIn('v' + server.VERSION, (root / 'ui/dist/app.html').read_text(encoding='utf-8'))
         legacy = json.loads((root / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], legacy["name"])
         self.assertEqual(manifest["version"], legacy["version"])
+        self.assertEqual(legacy["version"], server.VERSION)
+        self.assertTrue((root / legacy["hooks"]).is_file())
+        self.assertEqual(manifest["extensions"]["com.openai"]["hooks"], legacy["hooks"])
+        self.assertIn("${PLUGIN_ROOT}", (root / legacy["mcpServers"]).read_text(encoding="utf-8"))
         self.assertLessEqual(len(manifest["extensions"]["com.openai"]["interface"]["shortDescription"]), 30)
         lines = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
@@ -221,7 +228,7 @@ class Durable(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         messages = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([x["id"] for x in messages], [1, 2, 3])
-        self.assertEqual(len(messages[1]["result"]["tools"]), 11)
+        self.assertEqual(len(messages[1]["result"]["tools"]), 12)
         self.assertFalse(messages[2]["result"].get("isError", False))
 
     def test_native_global_entrypoint_is_not_thread_browser_or_tray(self):

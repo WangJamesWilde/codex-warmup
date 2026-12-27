@@ -11,8 +11,10 @@ if (-not $pluginCodex) {
 } else { $pluginCodexPath = $pluginCodex.Source }
 & $pluginPython -B -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10+ required"'
 if ($LASTEXITCODE -ne 0) { throw 'Python prerequisite failed.' }
+& $pluginPython -B (Join-Path $pluginSource 'install_check.py')
+if ($LASTEXITCODE -ne 0) { throw 'Stop the old worker before installing. See README for upgrade steps.' }
 & $pluginCodexPath plugin marketplace add $PSScriptRoot --json
-if ($LASTEXITCODE -ne 0) { throw 'Marketplace registration failed.' }
+if ($LASTEXITCODE -ne 0) { throw 'Marketplace registration failed. When upgrading, re-run from the originally registered folder.' }
 & $pluginCodexPath plugin add codex-warmup@codex-warmup-local --json
 if ($LASTEXITCODE -ne 0) { throw 'Plugin installation failed.' }
 if ($LoginStart) {
@@ -23,4 +25,7 @@ if ($Enable) {
     & $pluginPython -B (Join-Path $pluginSource 'server.py') enable
     if ($LASTEXITCODE -ne 0) { throw 'Warm-up enable failed; inspect state before retrying.' }
 }
-& $pluginPython -B (Join-Path $pluginSource 'server.py') status
+# Never echo chat titles, messages or local diagnostics into install logs.
+& $pluginPython -B -X utf8 (Join-Path $pluginSource 'server.py') status | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Plugin installed, but local status failed. Please check the data folder.' }
+Write-Output 'Codex Warmup 0.6.6 installed. Reload the plugin and review hooks, then use the night manager.'

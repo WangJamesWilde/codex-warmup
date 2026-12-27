@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -17,11 +18,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from engine import Store, data_home, enable, tick, worker
 from runtime import Rpc
-from diagnostics import failure, process_alive, record
+from diagnostics import failure, process_alive, public_error, record
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.6.0"
-UI_URI = "ui://codex-warmup/manage-v0-6-0"
+VERSION = "0.6.6"
+UI_URI = "ui://codex-warmup/manage-v0-6-6"
 
 
 def icons():
@@ -103,7 +104,10 @@ def launch(store):
         proc = subprocess.Popen([str(python), "-B", str(worker_script()), "--data-dir", str(store.root), "worker"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 cwd=store.root,
-                                creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS) if os.name == "nt" else 0)
+                                # DETACHED_PROCESS only detaches the console. A host job can
+                                # still kill it during MCP recycling unless we also break away.
+                                creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS |
+                                               subprocess.CREATE_BREAKAWAY_FROM_JOB) if os.name == "nt" else 0)
     except OSError as exc:
         record(store, 'worker_launch_failed', failure(exc, 'launch'), 'worker_last_error')
         raise
@@ -111,20 +115,51 @@ def launch(store):
     return {"started_pid": proc.pid}
 
 
-def recover_worker(store):
+def recover_worker(store, trigger='plugin_loaded'):
     """Restore existing consent on MCP load; never re-enable or rebind an account."""
     try:
         if store.get('enabled', False) is not True:
             return {'not_started': 'paused'}
         result = launch(store)
         if result.get('started_pid'):
-            record(store, 'worker_auto_recovered', {'worker_pid': result['started_pid'], 'trigger': 'plugin_loaded'})
+            record(store, 'worker_auto_recovered', {'worker_pid': result['started_pid'], 'trigger': trigger})
         return result
     except Exception as exc:
         # A background launch failure must not break MCP discovery or the UI
         # through which the user can inspect diagnostics and pause the plugin.
-        record(store, 'worker_recovery_failed', failure(exc, 'plugin_load'), 'worker_last_error')
+        record(store, 'worker_recovery_failed', failure(exc, 'plugin_load' if trigger == 'plugin_loaded' else trigger), 'worker_last_error')
         return {'not_started': 'launch_failed'}
+
+
+class WorkerSupervisor:
+    """MCP-scoped health checks, independent of read-only status/UI calls."""
+    def __init__(self, store, interval=60):
+        self.store, self.interval = store, interval
+        self.stopped = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.run, name='warmup-health', daemon=True)
+            self.thread.start()
+
+    def check(self):
+        result = recover_worker(self.store, trigger='health_check')
+        try:
+            self.store.put('worker_supervision', {'at': int(time.time()), 'pid': os.getpid(),
+                           'version': VERSION, 'result': result})
+        except Exception:
+            pass
+        return result
+
+    def run(self):
+        # Initial recovery is handled by the handshake. Stop promptly at MCP EOF;
+        # never stop the detached worker just because its observer disconnected.
+        while not self.stopped.wait(self.interval):
+            self.check()
+
+    def close(self):
+        self.stopped.set()
 
 
 def autostart(store, enabled):
@@ -154,7 +189,7 @@ def autostart(store, enabled):
 
 
 TOOLS = [
-    {"name": "warmup_manage", "title": "预热管理", "description": "从原生导航打开本地预热管理页面，不发送模型请求。",
+    {"name": "warmup_manage", "title": "夜间续聊", "description": "从原生导航打开夜间续聊与预热管理页面，不发送模型请求。",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": False, "destructiveHint": False},
      "icons": icons(),
@@ -163,10 +198,11 @@ TOOLS = [
     {"name": "warmup_chats", "title": "选择续聊对话", "description": "只读搜索本机已有对话，不发送消息。",
      "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "maxLength": 120}, "cursor": {"type": "string"}}, "additionalProperties": False},
      "annotations": {"readOnlyHint": True}, "_meta": {"ui": {"visibility": ["app", "model"]}}},
-    {"name": "warmup_rule_save", "title": "保存续聊规则", "description": "经用户明确同意保存选定对话及消息。trigger=after_recovery是额度恢复后发送的预输入，允许正常收尾；quota_stop仅恢复额度中断。省略保留原规则条件，新规则省略仍为quota_stop。默认单次，保存不发消息。",
+    {"name": "warmup_rule_save", "title": "保存续聊规则", "description": "经同意安排夜间续聊用 trigger=night_guard，单次锁定本回合的额度中断。低额度提示给出 checkpoint_for 和 expected_revision 时可按授权把自己的下一步存成 after_recovery，正常收尾也可在恢复后续接。quota_stop 仅限确定的额度中断。保存时不发。",
      "inputSchema": {"type": "object", "properties": {"thread_id": {"type": "string"}, "message": {"type": "string", "maxLength": 4000},
                      "repeat": {"type": "boolean"}, "enabled": {"type": "boolean"}, "confirm_send": {"type": "boolean"},
-                     "trigger": {"type": "string", "enum": ["quota_stop", "after_recovery"]},
+                     "checkpoint_for": {"type": "string", "maxLength": 36},
+                     "trigger": {"type": "string", "enum": ["quota_stop", "after_recovery", "night_guard"]},
                      "run_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 1000}, "expected_revision": {"type": "integer", "minimum": 0}},
                      "required": ["thread_id", "message", "confirm_send"], "additionalProperties": False}},
     {"name": "warmup_rule_set_enabled", "title": "快捷加入或取消续聊", "description": "按用户点击设定指定对话的自动续聊开关。首次加入默认继续、单次，再次加入保留原消息及重复设置；取消只停用，不删除配置，不立即发消息。",
@@ -179,16 +215,19 @@ TOOLS = [
                      "required": ["rule_id", "expected_revision", "run_limit", "confirm_send"], "additionalProperties": False}},
     {"name": "warmup_rule_remove", "title": "移除续聊规则", "description": "移除用户指定的本地续聊规则，不删除对话或发送历史。",
      "inputSchema": {"type": "object", "properties": {"rule_id": {"type": "string"}}, "required": ["rule_id"], "additionalProperties": False}},
-    {"name": "warmup_status", "description": "查看常驻预热状态、真实额度快照和最近结果；不会发模型请求。",
+    {"name": "warmup_status", "description": "查看续聊与预热状态、真实额度快照和最近结果；不会发模型请求。",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
      "annotations": {"readOnlyHint": True}},
-    {"name": "warmup_warning_configure", "title": "设置低额度提醒", "description": "按用户选择开启或关闭工具执行后当前回合的低额度提示，阈值3%或5%，每周期每对话一次。不发聊天、不保存续聊规则，仍需用户审阅并信任插件Hook。",
+    {"name": "warmup_auto_resume_configure", "title": "额度耗尽自动续聊", "description": "用户明确启用后，仅对新发生且确认usageLimitExceeded的主对话登记单次继续；沿用人工暂停、审批和Aion保护。不扫描历史；关闭取消未被手动改动的自动规则。",
+     "inputSchema": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "confirm_send": {"type": "boolean"}},
+                     "required": ["enabled"], "additionalProperties": False}},
+    {"name": "warmup_warning_configure", "title": "设置低额度提醒", "description": "配置当前回合的低额度提示，阈值3%或5%，每周期每对话一次。不发聊天、不保存续聊规则，仍需用户审阅并信任插件Hook。",
      "inputSchema": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "threshold": {"type": "integer", "enum": [3, 5]}},
                      "required": ["enabled", "threshold"], "additionalProperties": False}},
-    {"name": "warmup_enable", "description": "经用户明确授权启用本地后台；预热仅gpt-5.6-luna low，额度恢复后按用户保存的触发条件续接选定对话，不修改模型和权限。",
-     "inputSchema": {"type": "object", "properties": {"confirm_quota_spend": {"type": "boolean"}},
+    {"name": "warmup_enable", "description": "经授权启用本地后台。夜间续聊用 resume_only=true，按用户规则续接原对话，无额外预热。旧模式还会用 gpt-5.6-luna low 预热。",
+     "inputSchema": {"type": "object", "properties": {"confirm_quota_spend": {"type": "boolean"}, "resume_only": {"type": "boolean"}},
                      "required": ["confirm_quota_spend"], "additionalProperties": False}},
-    {"name": "warmup_pause", "description": "暂停常驻预热，后台当前操作结束后退出。不会中断桌面端其他对话。",
+    {"name": "warmup_pause", "description": "暂停续聊与预热，后台当前操作结束后退出。不会中断桌面端其他对话。",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "warmup_refresh", "description": "只读刷新当前额度和登录绑定状态，不发送模型请求、不使用重置券。",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -196,7 +235,10 @@ TOOLS = [
 ]
 
 
-def tool(store, name, args):
+def tool(store, name, args, context=None):
+    if name == 'warmup_auto_resume_configure':
+        from auto_resume import configure
+        return configure(store, args)
     if name == 'warmup_warning_configure':
         from quota_warning import configure
         return configure(store, args)
@@ -206,7 +248,7 @@ def tool(store, name, args):
         query = args.get('query', '')
         if not isinstance(query, str) or len(query) > 120:
             raise ValueError('Invalid search')
-        params = {'limit': 50, 'sortKey': 'updated_at', 'archived': False, 'useStateDbOnly': True,
+        params = {'limit': 50, 'sortKey': 'updated_at', 'archived': False, 'currentAccountOnly': True, 'useStateDbOnly': True,
                   'searchTerm': query, 'cursor': args.get('cursor')}
         with Rpc(store.root / 'empty-workspace') as rpc:
             page = rpc.call('thread/list', params)
@@ -227,13 +269,14 @@ def tool(store, name, args):
         from resume import remove_rule
         return remove_rule(store, args.get('rule_id'))
     if name == "warmup_enable":
-        if args != {"confirm_quota_spend": True}:
+        if (args.get("confirm_quota_spend") is not True or type(args.get('resume_only',False)) is not bool
+                or set(args) - {'confirm_quota_spend','resume_only'}):
             raise ValueError("Explicit authorization required")
-        enable(store)
+        enable(store, resume_only=args.get("resume_only", False))
         return {**launch(store), "enabled": True}
     if name == "warmup_pause":
         store.put("enabled", False)
-        store.event("paused_by_user")
+        record(store, "pause_requested", context or {"transport": "internal", "source_hint": "unknown"})
         return {"enabled": False, "stops_after_current_operation": True}
     if name == "warmup_refresh":
         with Rpc(store.root / "empty-workspace") as rpc:
@@ -243,7 +286,36 @@ def tool(store, name, args):
     raise ValueError("Unknown tool")
 
 
-def mcp(store):
+def execute_tool(store, name, args, transport="mcp", meta=None):
+    known = {definition['name'] for definition in TOOLS}
+    operation = name if isinstance(name, str) and name in known else 'unknown_tool'
+    # A client-supplied hint aids diagnosis, but is never proof of a human click or authorization.
+    hint = 'management_ui' if isinstance(meta, dict) and meta.get('codex-warmup/source') == 'management_ui' else 'unknown'
+    context = {'transport': transport, 'source_hint': hint, 'operation': operation}
+    try:
+        thread_hint = str(uuid.UUID(os.environ.get('CODEX_THREAD_ID', '')))
+    except (ValueError, TypeError, AttributeError):
+        thread_hint = None
+    if thread_hint:
+        # This identifies the launching context, not necessarily a later shared-view caller.
+        context['launch_thread_hint'] = thread_hint
+    mutating = operation not in ('warmup_status', 'warmup_manage', 'warmup_refresh', 'warmup_chats')
+    if mutating:
+        record(store, 'control_started', {**context, 'outcome': 'started', 'version': VERSION}, 'tool_last_control')
+    try:
+        value = tool(store, name, args, context)
+    except Exception as exc:
+        error = public_error(exc, operation)
+        record(store, 'tool_failed', {**failure(exc, 'tool'), **context, 'error': error}, 'tool_last_error')
+        if mutating:
+            record(store, 'control_failed', {**context, 'outcome': 'failed'}, 'tool_last_control')
+        raise
+    if mutating:
+        record(store, 'control_completed', {**context, 'outcome': 'completed'}, 'tool_last_control')
+    return value
+
+
+def _mcp(store, supervisor):
     initialized = recovery_checked = False
     for line in sys.stdin:
         try:
@@ -254,6 +326,7 @@ def mcp(store):
                 if initialized and not recovery_checked:
                     recovery_checked = True
                     recover_worker(store)
+                    supervisor.start()
                 continue
             if 'id' not in request:
                 continue
@@ -263,14 +336,14 @@ def mcp(store):
                 if version not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                     version = "2025-11-25"
                 result = {"protocolVersion": version, "capabilities": {"tools": {}, "resources": {}},
-                          "serverInfo": {"name": "codex-warmup", "title": "预热管理", "version": VERSION, "icons": icons()}}
+                          "serverInfo": {"name": "codex-warmup", "title": "夜间续聊", "version": VERSION, "icons": icons()}}
                 initialized = True
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
                 result = {"tools": TOOLS}
             elif method == "resources/list":
-                result = {"resources": [{"uri": UI_URI, "name": "warmup-manager", "title": "预热管理",
+                result = {"resources": [{"uri": UI_URI, "name": "warmup-manager", "title": "夜间续聊",
                                          "mimeType": "text/html;profile=mcp-app"}]}
             elif method == "resources/templates/list":
                 result = {"resourceTemplates": []}
@@ -283,17 +356,31 @@ def mcp(store):
             elif method == "tools/call":
                 params = request.get("params") or {}
                 try:
-                    value = tool(store, params.get("name"), params.get("arguments") or {})
+                    value = execute_tool(store, params.get("name"), params.get("arguments") or {},
+                                         meta=params.get("_meta"))
                     result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
                               "structuredContent": value}
                 except Exception as exc:
-                    result = {"isError": True, "content": [{"type": "text", "text": "Operation failed: " + type(exc).__name__}]}
+                    operation = params.get("name")
+                    if not isinstance(operation, str) or operation not in {definition['name'] for definition in TOOLS}:
+                        operation = 'unknown_tool'
+                    error = public_error(exc, operation)
+                    result = {"isError": True, "structuredContent": {"error": error},
+                              "content": [{"type": "text", "text": error["message"]}]}
             else:
                 print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}}), flush=True)
                 continue
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}, ensure_ascii=False), flush=True)
         except (ValueError, KeyError, TypeError):
             print(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid request"}}), flush=True)
+
+
+def mcp(store):
+    supervisor = WorkerSupervisor(store)
+    try:
+        _mcp(store, supervisor)
+    finally:
+        supervisor.close()
 
 
 def main():
@@ -314,10 +401,9 @@ def main():
     elif args.command == "status":
         print(json.dumps(store.status(), ensure_ascii=False, indent=2))
     elif args.command == "pause":
-        print(json.dumps(tool(store, "warmup_pause", {})))
+        print(json.dumps(execute_tool(store, "warmup_pause", {}, transport="cli")))
     elif args.command == "enable":
-        enable(store)
-        print(json.dumps(launch(store)))
+        print(json.dumps(execute_tool(store, "warmup_enable", {"confirm_quota_spend": True}, transport="cli")))
     elif args.command.startswith("autostart-"):
         print(json.dumps(autostart(store, args.command == "autostart-on")))
     elif args.command == "check":

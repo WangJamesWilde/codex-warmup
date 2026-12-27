@@ -1,6 +1,6 @@
 """Durable scheduler: local metadata polling, at-most-once sends, no LLM timer."""
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -11,6 +11,8 @@ import uuid
 
 from runtime import Rpc, MODEL, EFFORT
 from diagnostics import failure, health, record
+
+WARNING_DEFAULT = {"enabled": True, "threshold": 5}
 
 
 def data_home():
@@ -87,9 +89,11 @@ class Store:
     def status(self):
         from resume import rules
         with self.db() as db:
-            events = [{"at": a, "event": n, "detail": d} for a, n, d in db.execute(
-                "SELECT at,name,detail FROM events ORDER BY rowid DESC LIMIT 8")]
+            events = [{"at": a, "event": n} for a, n in db.execute(
+                "SELECT at,name FROM events ORDER BY rowid DESC LIMIT 8")]
             probe = db.execute("SELECT at,result FROM actions WHERE kind != 'warmup' ORDER BY at DESC LIMIT 1").fetchone()
+            auto_events = dict(db.execute('SELECT status,count(*) FROM auto_quota_events GROUP BY status')) if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='auto_quota_events'").fetchone() else {}
         verification = None
         if probe and probe[1] != "reserved_no_retry":
             verification = {"at": probe[0], **json.loads(probe[1])}
@@ -98,35 +102,66 @@ class Store:
         for key in ("primary", "secondary"):
             w = (snap or {}).get(key) or {}
             if type(w.get("usedPercent")) in (int, float) and type(w.get("resetsAt")) is int:
-                display[key] = {"remaining_percent": 100 - w["usedPercent"],
-                                "resets_local": datetime.fromtimestamp(w["resetsAt"]).astimezone().isoformat(timespec="seconds")}
-        return {"enabled": self.get("enabled", False), "model": MODEL, "effort": EFFORT,
+                display['secondary' if w.get('windowDurationMins') == 10080 else key] = {"remaining_percent": 100 - w["usedPercent"],
+                                "resets_local": datetime.fromtimestamp(w["resetsAt"],timezone.utc).astimezone().isoformat(timespec="seconds")}
+        # Legacy caches used a weaker identity. Keep their messages private
+        # until the user explicitly verifies a current account via enable().
+        bound = self.get("bound_account") if self.get("binding_version") == 2 else None
+        all_rules = rules(self)
+        selected = [r for r in all_rules if r['account'] == bound]
+        auto = self.get('auto_quota_resume', {"enabled": False})
+        if auto.get('account') != bound:
+            auto = {"enabled": False}
+        return {"enabled": self.get("enabled", False), "resume_only": self.get("resume_only", False), "model": MODEL, "effort": EFFORT,
                 "worker": self.get("worker"), "quota": snap, "readable_quota": display,
                 "next_observed_reset": self.get("next_reset"), "last_result": self.get("last_result"),
                 "transport_verification": verification, "last_check": self.get("last_check"),
                 "login_autostart": self.get("autostart", False),
-                "selected_chats": rules(self), "automatic_resume": "selected_recovery_rules",
+                "selected_chats": selected, "inactive_binding_count": len(all_rules) - len(selected), "automatic_resume": "selected_recovery_rules",
                 "collaboration_bridge": {"configured": self.get("recovery_bridge") is not None},
                 "diagnostics": health(self), "resume_diagnostics": self.get("resume_diagnostics", {}),
-                "low_quota_warning": self.get('low_quota_warning', {'enabled': False, 'threshold': 5}),
+                "low_quota_warning": self.get('low_quota_warning', WARNING_DEFAULT),
+                "auto_quota_resume": auto,
+                "auto_quota_diagnostics": {"events": auto_events},
                 "events": events, "data_dir": str(self.root)}
 
 
+def window_keys(snapshot):
+    """Only layouts the backend actually reported. No fictional five-hour window."""
+    p, s = snapshot.get('primary') or {}, snapshot.get('secondary')
+    if not isinstance(p, dict):
+        return ()
+    if p.get('windowDurationMins') == 10080 and s is None:
+        return ('primary',)
+    if (p.get('windowDurationMins') == 300 and isinstance(s, dict)
+            and s.get('windowDurationMins') == 10080):
+        return ('primary', 'secondary')
+    return ()
+
+
+def can_use(snapshot, now):
+    return (valid(snapshot, now) and not snapshot.get('blocked')
+            and snapshot.get('ordinary_usage_allowed', True) is True
+            and all(snapshot[k]['usedPercent'] < 99.5 for k in window_keys(snapshot)))
+
+
 def valid(snapshot, now):
+    if not isinstance(snapshot, dict) or not snapshot.get('account'):
+        return False
     if snapshot.get("auth") != "chatgpt" or snapshot.get("limit_id") != "codex":
         return False
     if not isinstance(snapshot.get("at"), (int, float)) or not 0 <= now - snapshot["at"] <= 120:
         return False
-    primary = snapshot.get("primary") or {}
-    if primary.get("windowDurationMins") != 300:
+    keys = window_keys(snapshot)
+    if not keys:
         return False
-    for name in ("primary", "secondary"):
+    for name in keys:
         w = snapshot.get(name) or {}
         used = w.get("usedPercent")
         reset = w.get("resetsAt")
         if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
             return False
-        if type(reset) is not int or reset <= 0:
+        if type(reset) is not int or not 0 < reset < 253370764800:
             return False
     return True
 
@@ -135,10 +170,12 @@ def choose_cycle(snapshot, previous, next_reset, now):
     """Never infer quota recovery from the local clock alone."""
     if not valid(snapshot, now):
         return None, "quota_unknown_or_stale"
+    if window_keys(snapshot) != ('primary', 'secondary'):
+        return None, 'weekly_only'
     if previous and not valid(previous, previous.get('at', now)):
         previous = None
     p, w = snapshot["primary"], snapshot["secondary"]
-    if snapshot.get("blocked") or p["usedPercent"] >= 99.5 or w["usedPercent"] >= 99.5:
+    if not can_use(snapshot, now):
         return None, "waiting_for_included_quota"
     if p["usedPercent"] > 0:
         return None, "window_already_active"
@@ -177,24 +214,33 @@ def tick(store, rpc_factory=Rpc, now=None):
             return "paused_account_changed"
         old = store.get("snapshot")
         next_reset = store.get("next_reset")
-        from resume import observed_recovery, dispatch
+        from resume import observed_recovery, dispatch, observe_followup
         recovery = observed_recovery(snap, old, next_reset, now)
         if recovery:
             store.put('resume_recovery', recovery)
             store.event('resume_recovery_observed', 'tick')
         cycle, reason = choose_cycle(snap, old, next_reset, now)
+        if store.get('resume_only', False) or window_keys(snap) == ('primary',):
+            cycle = None
+            store.put("pending_cycle", None)
+            if valid(snap, now) and not snap.get('blocked'):
+                reason = 'resume_only'
         if cycle is not None:
             store.put("pending_cycle", {"cycle": cycle, "reason": reason})
         pending = store.get("pending_cycle")
-        if pending and valid(snap, now) and not snap.get("blocked"):
+        if pending and can_use(snap, now) and window_keys(snap) == ('primary', 'secondary'):
             if snap["primary"]["usedPercent"] == 0 and snap["secondary"]["usedPercent"] < 99.5:
                 cycle, reason = pending["cycle"], pending["reason"]
             elif snap["primary"]["usedPercent"] > 0:
                 store.put("pending_cycle", None)
-        store.put("snapshot", snap)
+        if valid(snap, now):
+            store.put("snapshot", snap)
         if valid(snap, now) and snap["primary"]["resetsAt"] > now:
             store.put("next_reset", snap["primary"]["resetsAt"])
         store.put("last_check", {"at": now, "reason": reason})
+        from auto_resume import collect
+        collect(store, rpc, snap, now)
+        observe_followup(store, rpc, snap, now)
         if cycle is None:
             dispatch(store, rpc, snap, now)
             return reason
@@ -207,7 +253,7 @@ def tick(store, rpc_factory=Rpc, now=None):
             dispatch(store, rpc, snap, now)
             return "already_attempted_or_paused"
         store.put("pending_cycle", None)
-        if not store.get("enabled", False):
+        if not store.get("enabled", False) or store.get("resume_only", False):
             return "paused_before_send"
         store.event("sending_once", reason)
         try:
@@ -230,12 +276,14 @@ def tick(store, rpc_factory=Rpc, now=None):
         return "attempted_once"
 
 
-def enable(store):
+def enable(store, resume_only=False):
     with Rpc(store.root / "empty-workspace") as rpc:
         snap = rpc.snapshot()
         if not valid(snap, int(time.time())):
-            raise RuntimeError("Cannot enable: verified ChatGPT five-hour/weekly quota unavailable")
-        if not rpc.model_available():
+            raise RuntimeError("Cannot enable: verified ChatGPT quota window unavailable")
+        if window_keys(snap) == ('primary',):
+            resume_only = True
+        if not resume_only and not rpc.model_available():
             raise RuntimeError("Requested gpt-5.6-luna is not available; no fallback")
     # Capture a real recovery BEFORE replacing the previous quota observation.
     # This also covers a window already used by another chat while paused.
@@ -245,9 +293,14 @@ def enable(store):
         if recovery:
             store.put('resume_recovery', recovery)
             store.event('resume_recovery_observed', 'enable')
+    if store.get("bound_account") != snap["account"]:
+        for key in ("next_reset", "pending_cycle", "resume_recovery"):
+            store.put(key, None)
+    store.put("resume_only", bool(resume_only))
     store.put("bound_account", snap["account"])
+    store.put("binding_version", 2)
     # First nonempty window is observed, not warmed again unnecessarily.
-    store.put("snapshot", snap if snap["primary"]["usedPercent"] > 0 else None)
+    store.put("snapshot", snap if resume_only or snap["primary"]["usedPercent"] > 0 or snap.get("blocked") else None)
     if snap["primary"]["resetsAt"] > snap["at"]:
         store.put("next_reset", snap["primary"]["resetsAt"])
     store.put("enabled", True)

@@ -41,12 +41,13 @@ def queue_message(thread_id, message):
     # The queue command uses the existing chat's model. No model, permissions,
     # reset-credit, account, or tool-approval overrides are supplied.
     try:
-        result = subprocess.run([str(executable()), 'queue', '--thread', thread_id, '--message', message],
+        result = subprocess.run([str(executable()), 'queue', '--resume', '--thread', thread_id, '--message', message],
                                 env=environment(), stdin=subprocess.DEVNULL, capture_output=True,
                                 encoding='utf-8', errors='replace', timeout=40,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         accepted = result.returncode == 0 and 'Queued message ' in result.stdout
         return {'queued': accepted, 'state': 'queued' if accepted else 'unconfirmed_no_retry',
+                'resume_requested': True, 'wake_warning': bool((result.stderr or '').strip()),
                 'execution_confirmed': False}
     except subprocess.TimeoutExpired:
         return {'queued': False, 'state': 'unconfirmed_no_retry', 'execution_confirmed': False}
@@ -184,6 +185,16 @@ class Rpc:
         return item
 
     def call(self, method, params=None, timeout=40):
+        if method == 'thread/turns/list':
+            params = {**(params or {}), 'itemsView': 'notLoaded'}
+        if method == 'thread/read' and (params or {}).get('threadId'):
+            # thread/read does not expose archival state. Restrict the lookup
+            # to the selected id; an empty result is not permission to resume.
+            tid = params['threadId']
+            visible = self.call('thread/list', {'includedThreadIds': [tid],
+                'currentAccountOnly': True, 'archived': False, 'limit': 1}, timeout)
+            if not any(row.get('id') == tid for row in visible.get('data', [])):
+                raise MetadataError('thread/list')
         self.seq += 1
         rid = self.seq
         self.send({"id": rid, "method": method, "params": params})
@@ -206,14 +217,20 @@ class Rpc:
         account = self.call("account/read", {"refreshToken": False}).get("account") or {}
         raw = self.call("account/rateLimits/read")
         bucket = (raw.get("rateLimitsByLimitId") or {}).get("codex") or raw.get("rateLimits") or {}
-        # A digest detects sign-in changes without retaining email/account identity.
-        identity = "|".join(str(account.get(k) or "") for k in ("type", "email", "id", "accountId"))
+        # Namespace even when the workspace ID is absent. A pre-0.6.6 account
+        # must never inherit another workspace's sending permission on upgrade.
+        identity = json.dumps(["codex-warmup:v2", account.get("type"), account.get("email"),
+                               account.get("id"), account.get("accountId"), raw.get("accountId")],
+                              ensure_ascii=False, separators=(",", ":"))
         if not account.get("email") and not account.get("id") and not account.get("accountId"):
             raise RuntimeError("Account identity unavailable; cannot bind automation safely")
         return {"at": int(time.time()), "account": hashlib.sha256(identity.encode()).hexdigest(),
                 "auth": account.get("type"), "plan": account.get("planType"),
                 "primary": bucket.get("primary"), "secondary": bucket.get("secondary"),
-                "blocked": bool(bucket.get("spendControlReached") or bucket.get("rateLimitReachedType")),
+                "ordinary_usage_allowed": raw.get("ordinaryUsageAllowed") is True,
+                "permission_unknown": type(raw.get("ordinaryUsageAllowed")) is not bool,
+                "blocked": bool(raw.get("ordinaryUsageAllowed") is not True
+                                or bucket.get("spendControlReached") or bucket.get("rateLimitReachedType")),
                 "limit_id": bucket.get("limitId")}
 
     def model_available(self):

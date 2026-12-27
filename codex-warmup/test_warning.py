@@ -30,10 +30,20 @@ class Warning(unittest.TestCase):
     def emit(self):
         return warning(self.event,self.temp.name,NOW)
 
-    def test_default_disabled_does_not_emit_or_create_rules(self):
+    def test_default_enabled_and_explicit_opt_out_preserved(self):
+        self.assertTrue(self.emit())
+        self.store.put('snapshot',None)
+        self.assertEqual(self.store.status()['low_quota_warning'], {'enabled':True,'threshold':5})
+        configure(self.store,{'enabled':False,'threshold':5})
+        self.store.put('snapshot',snapshot(95,reset=38000))
         self.assertEqual(self.emit(),{})
         with self.store.db() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM actions').fetchone()[0],0)
+
+    def test_prompt_and_tool_hooks_share_the_same_cycle_claim(self):
+        result=warning(dict(self.event,hook_event_name='UserPromptSubmit'),self.temp.name,NOW)
+        self.assertEqual(result['hookSpecificOutput']['hookEventName'],'UserPromptSubmit')
+        self.assertEqual(self.emit(),{})
 
     def test_threshold_five_outputs_informational_context_once_without_control_fields(self):
         configure(self.store,{'enabled':True,'threshold':5})
@@ -119,11 +129,12 @@ class Warning(unittest.TestCase):
 
     def test_packaged_hook_has_no_async_turn_or_approval_mutations(self):
         spec=json.loads((Path(__file__).parent/'hooks/hooks.json').read_text(encoding='utf-8'))
-        self.assertEqual(set(spec['hooks']),{'PostToolUse'})
-        handler=spec['hooks']['PostToolUse'][0]['hooks'][0]
-        self.assertEqual(handler['timeout'],3)
-        self.assertIn('${PLUGIN_ROOT}',handler['command'])
-        self.assertNotIn('async',handler)
+        self.assertEqual(set(spec['hooks']),{'PostToolUse','UserPromptSubmit','PostModelRequest'})
+        for groups in spec['hooks'].values():
+            handler=groups[0]['hooks'][0]
+            self.assertEqual(handler['timeout'],3)
+            self.assertIn('${PLUGIN_ROOT}',handler['command'])
+            self.assertNotIn('async',handler)
 
 
 if __name__=='__main__':unittest.main()

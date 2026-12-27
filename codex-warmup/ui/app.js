@@ -1,8 +1,9 @@
 import {App, applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
 import '@openai/mcp-extensions/app/styles.css';
+import {createFeedback, errorMessage} from './feedback.mjs';
 
-const app = new App({name:'codex-warmup',version:'0.6.0'}, {availableDisplayModes:['fullscreen']});
+const app = new App({name:'codex-warmup',version:'0.6.6'}, {availableDisplayModes:['fullscreen']});
 new OpenAIExtensions(app);
 const $ = id => document.getElementById(id);
 let state = null;
@@ -15,13 +16,18 @@ let quickCursor = null;
 let quickLoaded = false;
 let quickRequest = 0;
 const modeDrafts = new Map();
+const feedback = createFeedback();
 const reasons = {
   checking:'正在检查额度', window_already_active:'窗口已经活跃，无需重复预热',
   waiting_for_included_quota:'额度不足，等待恢复', quota_unknown_or_stale:'额度信息不可用，等待刷新',
   waiting_for_observed_reset:'等待服务器确认额度恢复', stopped:'后台已停止', paused:'已暂停',
   attempted_once:'本周期已尝试一次预热', already_attempted_or_paused:'本周期已处理，未重复发送',
   warmup_model_unavailable:'Luna 暂不可用，保留待处理窗口', paused_account_changed:'登录账号变化，已自动暂停',
-  enabled:'预热已启用', paused_by_user:'预热已暂停', sending_once:'发送一次预热请求',
+  resume_only:'只开续聊，等待恢复', recheck_unavailable:'额度复查暂时失败，保留次数',
+  enabled:'已启用后台', paused_by_user:'预热已暂停（旧记录未区分来源）',
+  pause_requested:'已收到暂停请求（来源见诊断）', control_started:'正在处理控制操作',
+  control_completed:'控制操作已完成', control_failed:'控制操作未完成', tool_failed:'接口操作失败（详情见诊断）',
+  sending_once:'发送一次预热请求',
   request_finished:'预热请求结束', check_failed:'检查未完成，稍后再试',
   observed_extra_recovery:'检测到额外额度恢复', observed_blocking_quota_recovered:'额度阻塞已解除',
   resume_rule_saved:'已保存续聊规则', resume_queued:'续聊消息已进入队列',
@@ -40,12 +46,13 @@ const reasons = {
   warmup_failed:'预热请求未确认，详见诊断；不会自动重发',
   resume_recovery_observed:'已记录额度恢复（包括重新启用期间）', paused_for_upgrade:'升级期间短暂停止后台', upgrade_finished:'插件升级完成',
 };
-const skipNotes={waiting_recovery_evidence:'尚未取得额度恢复证据，未发送',waiting_next_recovery:'等待下一次额度恢复',
+const skipNotes={recheck_unavailable:'最后一次检查未完成，保留本次机会',cancelled_state_changed:'原对话有变动，未发送',waiting_recovery_evidence:'尚未取得额度恢复证据，未发送',waiting_next_recovery:'等待下一次额度恢复',
   desktop_not_running:'Codex桌面程序未运行，保留待发送',quota_unavailable:'额度不可用，未发送',
   chat_busy_or_unknown:'对话正在运行或状态不明确，未发送',no_quota_stop_evidence:'没有额度中断记录，未发送',
   not_proven_quota_stop:'最新回合并非已确认的额度中断（或已经手动续上）',chat_metadata_unknown:'缺少对话元数据，未发送',
   goal_paused_or_not_actionable:'对话目标已暂停或受预算限制，未发送',already_attempted:'此额度中断已处理，不重复投递'};
 Object.assign(skipNotes,{preinput_anchor_changed:'单次预输入保存后已有新一轮工作，未发送；如仍需要，请重新编辑保存',
+  turn_completion_unrecorded:'回合结束记录尚未写入（退出或重启后可能出现）；未推断额度中断，规则次数保留',
   chat_progressed_after_recovery:'对话在额度恢复后仍有进展，不重复启动',not_safe_preinput_target:'不是正常完成或明确额度中断，未发送'});
 function error(message){$('error').textContent=message;$('error').hidden=!message;}
 function localDate(seconds){return seconds?new Date(seconds*1000).toLocaleString('zh-CN',{hour12:false}):'未知';}
@@ -68,13 +75,21 @@ function render(value){
   $('enabled').title=value.enabled?'后台开关已开启；此处显示实际进程和心跳状态':'后台开关已关闭，不会自动恢复';
   $('toggle').textContent=value.enabled?'暂停后台':'启用后台';
   $('toggle').disabled=busy;
+  $('service-mode').textContent=!value.enabled?'尚未启用':value.resume_only?'只开续聊':'续聊 + Luna 预热';
   $('autostart').textContent=value.login_autostart?'已开启':'未开启';
-  const warning=value.low_quota_warning||{enabled:false,threshold:5};
+  const warning=value.low_quota_warning||{enabled:true,threshold:5};
   $('warning-threshold').value=String(warning.threshold);
   $('warning-toggle').textContent=warning.enabled?'关闭低额度提醒':'开启低额度提醒';
   $('warning-toggle').disabled=busy;
+  $('auto-resume-toggle').textContent=value.auto_quota_resume?.enabled?'关闭额度耗尽自动续聊':'开启额度耗尽自动续聊';
+  $('auto-resume-toggle').disabled=busy;
+  const autoCounts=value.auto_quota_diagnostics?.events||{};
+  $('auto-resume-note').textContent=`本地观察：待核对 ${autoCounts.pending||0} · 已登记 ${autoCounts.armed||0} · 保留原规则 ${autoCounts.existing_rule_preserved||0}。观察失败不等于额度中断；未开启或未信任钩子时不会登记。`;
+  const weeklyOnly=value.quota?.primary?.windowDurationMins===10080&&!value.quota?.secondary;
+  $('primary').closest('.card').hidden=weeklyOnly;
+  $('secondary').closest('.card').style.gridColumn=weeklyOnly?'1 / -1':'';
   for(const key of ['primary','secondary']){
-    const quota=value.readable_quota?.[key];
+    const quota=weeklyOnly&&key==='secondary'?(value.readable_quota?.secondary||value.readable_quota?.primary):value.readable_quota?.[key];
     $(key).textContent=quota?String(Math.round(quota.remaining_percent*10)/10):'—';
     $(key+'-bar').value=quota?Math.max(0,Math.min(100,quota.remaining_percent)):0;
     $(key+'-reset').textContent=quota?`下次重置：${new Date(quota.resets_local).toLocaleString('zh-CN',{hour12:false})}`:'等待服务器额度信息';
@@ -88,9 +103,14 @@ function render(value){
     diagLines.push(`进程：${value.worker?.pid||'未知'} · 心跳距今：${diagnosis.heartbeat_age_seconds??'未知'} 秒`);
     const last=diagnosis.last_error;
     if(last)diagLines.push(`最近异常：${localDate(last.at)} · ${last.stage} · ${last.type}${last.method?' · '+last.method:''}${last.rpc_code!==undefined?' · RPC '+last.rpc_code:''}${last.winerror!==undefined?' · Windows '+last.winerror:''}`);
+    const toolError=diagnosis.last_tool_error, control=diagnosis.last_control;
+    const origin = entry => entry.transport==='cli'?'命令行':entry.source_hint==='management_ui'?'MCP · 面板声明来源（非身份认证）':'MCP · 未标记来源';
+    if(toolError)diagLines.push(`最近操作失败（历史）：${localDate(toolError.at)} · ${origin(toolError)} · ${errorMessage(toolError.error)}`);
+    if(control)diagLines.push(`最近控制操作：${localDate(control.at)} · ${control.operation} · ${origin(control)} · ${control.outcome==='completed'?'已完成':control.outcome==='failed'?'未完成':'处理中'}`);
     const exit=diagnosis.last_exit;
-    if(exit)diagLines.push(`最近退出：${localDate(exit.at)} · ${exit.reason==='paused'?'已暂停':exit.reason==='lease_owned_elsewhere'?'另一后台实例持有运行权':exit.reason==='fatal_error'?'进程内部异常':exit.reason}`);
-    if(diagnosis.state==='process_exited')diagLines.push('若没有对应退出记录，可能是外部终止或崩溃；现有日志不能据此断定具体原因。');
+    const matchesExit=exit?.pid===value.worker?.pid && exit?.at>=diagnosis.last_start?.at;
+    if(exit)diagLines.push(`${matchesExit?'本次退出':'旧进程退出记录'}：${localDate(exit.at)} · ${exit.reason==='paused'?'已暂停':exit.reason==='lease_owned_elsewhere'?'另一后台实例持有运行权':exit.reason==='fatal_error'?'进程内部异常':exit.reason}`);
+    if(diagnosis.state==='process_exited'&&!matchesExit)diagLines.push('本次进程没有退出记录，现有日志无法确定具体原因。');
     diagLines.push(`诊断日志：${diagnosis.log_path}`);
   }else diagLines.push('当前后台尚未提供详细诊断。');
   $('diagnostic-detail').textContent=diagLines.join('\n');
@@ -104,6 +124,9 @@ function render(value){
     row.append(time,label);$('events').append(row);
   }
   if(!value.events?.length){$('events').textContent='暂无记录';$('events').className='empty';}
+  const archivedCount=Number(value.inactive_binding_count)||0;
+  $('inactive-bindings').hidden=!archivedCount;
+  $('inactive-bindings').textContent=archivedCount?'另有 '+archivedCount+' 条旧绑定规则未生效。升级或换账号后，请在当前账号重新选择需要的对话。':'';
   renderRules(value.selected_chats||[]);
   renderQuickChats();
 }
@@ -113,13 +136,13 @@ function modeLabel(rule){return ruleMode(rule)==='repeat'?'重复':ruleMode(rule
 function quickButton(chatId, rule=currentRule(chatId)){
   const button=document.createElement('button');button.className='quick-toggle';button.dataset.ruleToggle='';
   button.setAttribute('aria-pressed',String(!!rule?.enabled));
-  button.textContent=rule?.enabled?'✓ 已加入':'加入续聊';
-  button.title=rule?.enabled?'取消尚未投递的自动续聊，保留消息设置；不撤回已投递的消息':(rule?'沿用已保存的消息和重复设置，加入下一次自动续聊':'默认“继续／单次”，加入下一次自动续聊，不立即发送');
+  button.textContent=rule?.enabled?'✓ 已加入':rule?'按原设置启用':'只守本轮';
+  button.title=rule?.enabled?'取消尚未投递的自动续聊，保留消息设置；不撤回已投递的消息':(rule?'沿用已保存的消息和重复设置，加入下一次自动续聊':'只守这一轮，允许对话在低额度时写下进度，来不及写则在确认额度中断后续一次');
   button.disabled=busy;
   button.onclick=()=>action(async()=>{
     const result=rule?await call('warmup_rule_set_enabled',{thread_id:chatId,enabled:!rule.enabled,
       expected_revision:rule.revision,...(!rule.enabled?{confirm_send:true}:{})}):
-      await call('warmup_rule_save',{thread_id:chatId,message:'继续',run_limit:1,trigger:'after_recovery',enabled:true,expected_revision:0,confirm_send:true});
+      await call('warmup_rule_save',{thread_id:chatId,message:'继续',run_limit:1,trigger:'night_guard',enabled:true,expected_revision:0,confirm_send:true});
     if(result.conflict){render(await call('warmup_status'));throw Error('这条规则刚被修改，已刷新状态，请重新确认后操作。');}
   });
   return button;
@@ -135,7 +158,8 @@ function renderQuickChats(){
     const title=document.createElement('div');title.className='quick-title';title.textContent=chat.title;title.title=chat.title;
     const detail=document.createElement('div');detail.className='quick-detail';
     const project=chat.cwd?.replaceAll('\\','/').split('/').filter(Boolean).pop();
-    detail.textContent=[project,rule?`${rule.message==='继续'?'继续':'自定义消息'} · ${modeLabel(rule)}`:'默认：继续 · 单次'].filter(Boolean).join(' · ');
+    const scope=rule?.trigger==='after_recovery'?'预输入':rule?.trigger==='night_guard'?'本轮夜间续聊':'仅额度中断';
+    detail.textContent=[project,rule?`${scope} · ${rule.message==='继续'?'继续':'自定义消息'} · ${modeLabel(rule)}`:'本轮夜间续聊 · 单次'].filter(Boolean).join(' · ');
     info.append(title,detail);row.append(info,quickButton(chat.id,rule));list.append(row);
   }
   if(!quickChats.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='没有找到对话，请换个名称搜索。';list.append(empty);}
@@ -174,7 +198,7 @@ function renderRules(rules){
     toggle.append(toggleLabel,track);head.append(name,toggle);
     const message=document.createElement('div');message.className='rulemsg';message.textContent=rule.message;
     const condition=document.createElement('div');condition.className='foot';
-    condition.textContent=rule.trigger==='after_recovery'?'预输入 · 额度恢复后发送，正常收尾也可':'额度中断恢复 · 必须确认因额度不足停止';
+    condition.textContent=rule.trigger==='night_guard'?'夜间续聊 · 本轮额度中断才续，允许对话补写进度':rule.trigger==='after_recovery'?'预输入 · 额度恢复后发送，正常收尾也可':'额度中断恢复 · 必须确认因额度不足停止';
     const foot=document.createElement('div');foot.className='rulehead';
     const note=document.createElement('span');note.className='rulefooter';
     const result=rule.last_result;
@@ -184,7 +208,7 @@ function renderRules(rules){
       bridge_queued:'协作消息已排队；不代表任务已完成',bridge_processing:'协作恢复回合已开始',
       bridge_completed:'协作恢复回合已完成；不代表整个任务验收通过',bridge_failed:'协作恢复失败；请查看原对话',
       bridge_unknown:'协作恢复结果未知；只查询回执，不重新投递'};
-    note.textContent=result?(bridgeNotes[result.state]||(result.state==='queued'?'已排队；队列接收不等于任务完成':result.state==='cancelled_state_changed'?'状态改变，未发送':'投递结果未确认，不自动重试')):(rule.enabled?'等待下一次额度恢复':'已停用，消息和重复设置已保留');
+    note.textContent=result?(bridgeNotes[result.state]||(result.state==='queued'?(result.followup_observed?'已排队，观察到后续回合':result.wake_warning?'已排队，启动有警告，请查看原对话':'已排队，等待后续回合'):result.state==='cancelled_state_changed'?'状态改变，未发送':'投递结果未确认，不自动重试')):(rule.enabled?'等待下一次额度恢复':'已停用，消息和重复设置已保留');
     if(skipNotes[skip?.reason])note.textContent=skipNotes[skip.reason];
     const buttons=document.createElement('div');buttons.className='rulebuttons';
     const edit=document.createElement('button');edit.textContent='编辑';edit.onclick=()=>openEditor(rule);
@@ -194,6 +218,7 @@ function renderRules(rules){
     const count=document.createElement('input');count.className='count-input';count.type='number';count.min='1';count.max='1000';count.step='1';
     count.setAttribute('aria-label','续聊次数');count.title='输入次数后按 Enter 或移开焦点保存';
     count.value=draft?.value||String(rule.run_limit>1?rule.run_limit:3);count.hidden=mode.value!=='count';
+    mode.disabled=rule.trigger==='night_guard';
     const commit=()=>{
       const limit=mode.value==='repeat'?null:mode.value==='once'?1:Number(count.value);
       if(limit!==null&&(!Number.isInteger(limit)||limit<1||limit>1000)){error('次数需要填写 1 到 1000 的整数。');return;}
@@ -235,7 +260,7 @@ async function loadChats(more=false){
 function openEditor(rule=null){
   editing=rule;$('editor').hidden=false;$('editor-title').textContent=rule?'编辑续聊规则':'添加续聊规则';
   $('rule-message').value=rule?.message||'继续';
-  $('rule-trigger').value=rule?(rule.trigger||'quota_stop'):'after_recovery';
+  $('rule-trigger').value=rule?(rule.trigger||'quota_stop'):'night_guard';
   $('chat-query').value='';$('chat-select').disabled=!!rule;$('search-chats').hidden=!!rule;
   $('chat-query').disabled=!!rule;nextCursor=null;
   if(rule){chats=[{id:rule.thread_id,title:rule.title}];chatOptions();$('chat-select').value=rule.thread_id;}
@@ -243,16 +268,28 @@ function openEditor(rule=null){
   $('editor').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
 function unpack(result){
-  if(result.isError) throw Error('操作没有完成，请检查本地后台状态。');
+  if(result.isError) throw Error(errorMessage(result.structuredContent?.error));
   if(result.structuredContent) return result.structuredContent;
   const item=result.content?.find(item=>item.type==='text');
   return item?JSON.parse(item.text):null;
 }
-async function call(name,args={}){return unpack(await app.callServerTool({name,arguments:args}));}
+async function call(name,args={}){
+  try{
+    const value=unpack(await app.callServerTool({name,arguments:args,_meta:{'codex-warmup/source':'management_ui'}}));
+    feedback.success(name);
+    if(!feedback.current)error('');
+    return value;
+  }catch(cause){
+    feedback.fail(name,cause.message||'连接失败，请稍后重试。');
+    error(feedback.current.message);
+    throw cause;
+  }
+}
 async function action(run){
   if(busy)return;
   busy=true;error('');$('toggle').disabled=true;$('refresh').disabled=true;
   $('warning-toggle').disabled=true;$('warning-threshold').disabled=true;
+  $('auto-resume-toggle').disabled=true;
   document.querySelectorAll('[data-rule-toggle]').forEach(button=>button.disabled=true);
   try{
     const extra=await run();const value=await call('warmup_status');
@@ -263,16 +300,20 @@ async function action(run){
     render(value);
   }
   catch(e){error(e.message||'连接失败，请稍后刷新。');}
-  finally{busy=false;$('toggle').disabled=!state;$('refresh').disabled=false;$('warning-toggle').disabled=!state;$('warning-threshold').disabled=false;document.querySelectorAll('[data-rule-toggle]').forEach(button=>button.disabled=false);}
+  finally{busy=false;$('toggle').disabled=!state;$('refresh').disabled=false;$('warning-toggle').disabled=!state;$('warning-threshold').disabled=false;$('auto-resume-toggle').disabled=!state;document.querySelectorAll('[data-rule-toggle]').forEach(button=>button.disabled=false);}
 }
 $('refresh').onclick=()=>action(()=>call('warmup_refresh'));
 $('warning-toggle').onclick=()=>action(()=>call('warmup_warning_configure',{
   enabled:!state?.low_quota_warning?.enabled,threshold:Number($('warning-threshold').value)}));
 $('warning-threshold').onchange=()=>action(()=>call('warmup_warning_configure',{
   enabled:!!state?.low_quota_warning?.enabled,threshold:Number($('warning-threshold').value)}));
+$('auto-resume-toggle').onclick=()=>action(()=>call('warmup_auto_resume_configure',{
+  enabled:!state?.auto_quota_resume?.enabled,confirm_send:true}));
 $('toggle').onclick=()=>state?.enabled?action(()=>call('warmup_pause')):($('confirm').hidden=false);
 $('cancel-enable').onclick=()=>{$('confirm').hidden=true;};
-$('confirm-enable').onclick=()=>action(async()=>{$('confirm').hidden=true;await call('warmup_enable',{confirm_quota_spend:true});});
+const startWorker=resume_only=>action(async()=>{$('confirm').hidden=true;await call('warmup_enable',{confirm_quota_spend:true,resume_only});});
+$('confirm-enable').onclick=()=>startWorker(true);
+$('enable-preheat').onclick=()=>startWorker(false);
 $('add-rule').onclick=()=>openEditor();
 $('cancel-rule').onclick=()=>{$('editor').hidden=true;};
 $('search-chats').onclick=()=>loadChats();
@@ -287,7 +328,7 @@ $('save-rule').onclick=()=>{
   if(!thread||!message){error('请选择对话并填写消息。');return;}
   action(async()=>{
     const original=editing||currentRule(thread);
-    const result=await call('warmup_rule_save',{thread_id:thread,message,run_limit:original?original.run_limit:1,enabled:true,
+    const result=await call('warmup_rule_save',{thread_id:thread,message,run_limit:$('rule-trigger').value==='night_guard'?1:(original?original.run_limit:1),enabled:true,
       trigger:$('rule-trigger').value,
       expected_revision:original?.revision||0,confirm_send:true});
     if(result.conflict){render(await call('warmup_status'));throw Error('规则已变化，请重新打开编辑后保存。');}
@@ -297,6 +338,26 @@ $('save-rule').onclick=()=>{
 app.ontoolresult=result=>{try{render(unpack(result));}catch(e){error(e.message);}};
 app.onhostcontextchanged=hostStyle;
 app.connect().then(async()=>{hostStyle(app.getHostContext());if(!state)await action(async()=>{});await loadQuickChats();}).catch(()=>error('当前宿主没有完成 MCP App 连接。请从 Codex 插件侧边栏入口打开，而不是普通浏览器。'));
-const timer=setInterval(()=>{if(!busy)call('warmup_status').then(render).catch(()=>error('暂时无法读取后台状态，稍后会重新检查。'));},15000);
+let polling=false;
+const timer=setInterval(async()=>{
+  if(busy||polling)return;
+  polling=true;
+  try{
+    const retry=feedback.probe();
+    let fresh;
+    // Retry only the read-only quota query, at most once a minute. Never replay a mutation.
+    if(retry)try{fresh=await call(retry);}catch{}
+    const value=await call('warmup_status');
+    if(fresh?.snapshot){
+      value.quota=fresh.snapshot;value.readable_quota={};
+      for(const key of ['primary','secondary']){
+        const w=fresh.snapshot[key];
+        if(typeof w?.usedPercent==='number'&&w.resetsAt)value.readable_quota[key]={remaining_percent:100-w.usedPercent,resets_local:new Date(w.resetsAt*1000).toISOString()};
+      }
+    }
+    render(value);
+  }catch{}
+  finally{polling=false;}
+},15000);
 window.addEventListener('pagehide',()=>clearInterval(timer));
 document.modelContext?.registerTool({name:'read_warmup_panel',description:'Read the visible warm-up status without sending a model request.',inputSchema:{type:'object',properties:{}},annotations:{readOnlyHint:true},async execute(){return JSON.stringify({enabled:state?.enabled,quota:state?.readable_quota,worker:state?.worker?.state,selectedChats:state?.selected_chats?.map(rule=>({title:rule.title,message:rule.message,repeat:rule.repeat,enabled:rule.enabled}))||[]});}});
