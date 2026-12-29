@@ -1,0 +1,66 @@
+{
+  "fixture": "isolated CLI and loopback Responses stub",
+  "credentials": false,
+  "injected_transport_argument": "--remote loopback",
+  "default_daemon": false,
+  "scheduling": "night_guard -> low-quota hook -> checkpoint_for + expected_revision -> after_recovery",
+  "quota_used_pct": [
+    96,
+    100,
+    0
+  ],
+  "recovery_polls": 2,
+  "account_wide_auto_permission": false,
+  "layout": "five-hours-and-week",
+  "version": "0.6.9",
+  "cli_version": "codex-cli 0.180.0-alpha.5.1",
+  "initial_loaded_state": "notLoaded",
+  "checkpoint": {
+    "matched_hint": true,
+    "same_anchor": true,
+    "revision": [
+      1,
+      2
+    ],
+    "stale_revision_rejected": true,
+    "immediate_sends": 0
+  },
+  "before_recovery": {
+    "status": "failed",
+    "error": "usageLimitExceeded",
+    "completed_at_seconds": 1798279516
+  },
+  "account_wide_failure_check": {},
+  "queue_started_utc": "2026-12-29T04:17:13.259+00:00",
+  "transport": {
+    "attempts": 1,
+    "state": "queued",
+    "resume_requested": true,
+    "execution_confirmed_by_queue": false,
+    "remaining_runs": 0
+  },
+  "cli_exit_code": 0,
+  "resume_warning": false,
+  "readback": [
+    {
+      "utc": "2026-12-29T04:17:13.858+00:00",
+      "pending": 0,
+      "new_turn": true,
+      "status": "inProgress",
+      "error": null
+    },
+    {
+      "utc": "2026-12-29T04:17:14.023+00:00",
+      "pending": 0,
+      "new_turn": true,
+      "status": "completed",
+      "error": null
+    }
+  ],
+  "fixture_requests": 1,
+  "expected_user_input_matched": true,
+  "unique_marker_matched": true,
+  "marker_field": "queued_message",
+  "test_app_server_closed": true,
+  "test_provider_closed": true
+}

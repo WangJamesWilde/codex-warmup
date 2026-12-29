@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>夜间续聊与预热管理</title>
+<title>预热管理</title>
 <style>/*__SDK_STYLES__*/.script-sample{margin:12px 0;padding:12px 16px;border-radius:4px 12px 12px 4px;background:rgba(31,160,123,.09);border-left:3px solid #159169;font-size:14px;line-height:1.8;user-select:all}.confirm-actions{flex-wrap:wrap}
 </style>
 <style>
@@ -22,12 +22,12 @@ section.panel{border-top:1px solid var(--line);padding-top:26px;margin-top:26px}
 .script-sample{margin:12px 0;padding:12px 16px;border-radius:4px 12px 12px 4px;background:rgba(31,160,123,.09);border-left:3px solid #159169;font-size:14px;line-height:1.8;user-select:all}.confirm-actions{flex-wrap:wrap}
 </style></head>
 <body><main>
-<header><div><h1>夜间续聊</h1><p>电脑保持唤醒，别退出 Codex。额度恢复后，在原对话里接着做。</p></div><div class="actions"><span id="enabled" class="badge">连接中</span><button id="refresh">刷新</button><button id="toggle" class="primary" disabled>加载中</button></div></header>
+<header><div><h1>预热管理</h1><p>额度恢复后启动窗口，不打扰正在进行的任务。</p></div><div class="actions"><span id="enabled" class="badge">连接中</span><button id="refresh">刷新</button><button id="toggle" class="primary" disabled>加载中</button></div></header>
 <div id="error" class="notice error" role="alert" hidden></div>
-<div id="confirm" class="notice" hidden>“只开续聊”会按已授权的规则向原对话发消息，用你的订阅额度继续工作。不会购买额度、使用重置券或自动通过审批。<div class="confirm-actions"><button id="confirm-enable" class="primary">只开续聊</button><button id="enable-preheat">同时启用预热</button><button id="cancel-enable">取消</button></div></div>
+<div id="confirm" class="notice" hidden>启用后，后台会在符合条件时使用订阅额度预热，并执行你明确保存的续聊规则。不购买额度、不使用重置次数，也不改变原对话设置。<div class="confirm-actions"><button id="confirm-enable" class="primary">确认启用</button><button id="cancel-enable">取消</button></div></div>
 <div class="cards"><div class="card"><h2>五小时额度剩余</h2><div class="number"><span id="primary">—</span><small>%</small></div><progress id="primary-bar" max="100" value="0"></progress><div class="foot" id="primary-reset">等待额度信息</div></div><div class="card"><h2>每周额度剩余</h2><div class="number"><span id="secondary">—</span><small>%</small></div><progress id="secondary-bar" max="100" value="0"></progress><div class="foot" id="secondary-reset">等待额度信息</div></div></div>
 <div class="statusrow"><i id="health-dot" class="dot warn"></i><span id="health">正在连接 Codex</span><span class="sep">·</span><span id="sample-age">尚无快照</span></div>
-<div class="settings"><span>模式 <b id="service-mode">尚未启用</b></span><span>登录自启 <b id="autostart">—</b></span><span>检查周期 <b>约 60 秒</b></span></div>
+<div class="settings"><span id="preheat-setting">预热模型 <b id="preheat-model">GPT-5.6 Luna · 轻度</b></span><span id="weekly-note" hidden>仅周额度，恢复后按规则续聊</span><span>登录自启 <b id="autostart">—</b></span><span>检查周期 <b>约 60 秒</b></span></div>
 <details class="foot"><summary>后台诊断</summary><div id="diagnostic-detail" style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9;margin:12px 0">等待诊断信息</div></details>
 <section class="panel"><div class="sectionhead"><h2>让对话给自己留下一步</h2></div><p class="foot">启用后台，信任本插件的钩子。睡前把这句发给要继续的对话。</p><blockquote class="script-sample">今晚接着做，先给这轮开一次夜间续聊。额度快用完时，自己把下一步存进去。做完或等我确认就停。</blockquote><p class="foot">选「本轮夜间续聊」后，没来得及补进度就撞限，也会用预先留的那句话。只守这一轮，无需给所有对话开自动续聊。</p></section>
 <section class="panel"><div class="sectionhead"><h2>低额度提醒</h2><div class="actions"><select id="warning-threshold" aria-label="提醒阈值"><option value="5">剩余5%</option><option value="3">剩余3%</option></select><button id="warning-toggle" disabled>加载中</button></div></div><p class="foot" id="warning-note">在发消息或工具返回时检查五小时和周额度。快用完时提醒对话自己保存进度，是否保存由模型判断。纯推理期间无法插话。</p></section>
@@ -37,5 +37,5 @@ section.panel{border-top:1px solid var(--line);padding-top:26px;margin-top:26px}
 <div id="editor" class="editor" hidden><div class="sectionhead"><h2 id="editor-title">添加续聊规则</h2><button id="cancel-rule">取消</button></div><label class="field" for="chat-query">搜索已有对话</label><div class="searchrow"><input id="chat-query" type="text" maxlength="120" placeholder="输入对话名称"><button id="search-chats">搜索</button></div><label class="field" for="chat-select">选择对话</label><select id="chat-select"><option value="">请先搜索或加载最近对话</option></select><button id="more-chats" hidden>加载更多</button><label class="field" for="rule-trigger">触发条件</label><select id="rule-trigger"><option value="night_guard">本轮夜间续聊（只守这一轮，允许补写进度）</option><option value="after_recovery">额度恢复后发送预输入（正常收尾也可）</option><option value="quota_stop">仅续接因额度不足中断的任务</option></select><label class="field" for="rule-message">发送的消息</label><textarea id="rule-message" maxlength="4000">继续</textarea><p class="foot">等待服务器确认额度恢复后再发。夜间续聊只守这一轮，补写进度后会变成一次预输入，即使本轮正常收尾也可续上。你另起一轮后，旧的单次安排失效。只允许因额度中断才发，请选第三项。</p><div class="confirm-actions"><button id="save-rule" class="primary">保存规则</button></div></div>
 <p id="inactive-bindings" class="foot" hidden></p><div id="rules" class="empty"><strong>目前没有任何自动发送规则</strong>添加规则后，每条消息独立设置；默认只发送一次。</div><p class="foot">次数指投递尝试次数，不是账号重置券。结果不明不自动重发。沿用原模型；运行中、已知等待输入/审批、主动暂停或状态不明时不发送。旧规则保留原触发条件，修改时可明确选择预输入。</p></section>
 <section class="panel"><div class="sectionhead"><h2>最近记录</h2><span class="foot">仅保存本地运行结果</span></div><div id="events" class="empty">等待记录</div></section>
-<footer>v0.6.6 · 本地运行，无外置窗口、系统托盘或网页服务。电脑睡眠、网络不可用时不会强行唤醒或发送请求。<br>“请求完成”不等于已经验证新额度窗口开启。</footer>
+<footer>v0.6.9 · 电脑保持唤醒、联网，Codex 桌面端保持运行。</footer>
 </main><script>/*__APP_SCRIPT__*/</script></body></html>

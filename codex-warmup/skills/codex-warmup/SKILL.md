@@ -3,7 +3,7 @@ name: codex-warmup
 description: 在 Windows Codex 中查看可用额度，处理“今晚继续做”“睡觉时额度恢复再接上”“给自己留下一步”“只守本轮”、续聊规则、低额度提醒、恢复后预输入、后台暂停或可选预热。只查状态时不启动后台、不保存规则。
 ---
 
-# 夜间续聊
+# Codex 预热
 
 ## 用户授权只接着做当前任务时
 
@@ -16,7 +16,7 @@ description: 在 Windows Codex 中查看可用额度，处理“今晚继续做�
 
 ## 其他请求
 
-- 管理页在原生侧栏或更多的“夜间续聊”。提醒开关 warmup_warning_configure，阈值 5 或 3。UserPromptSubmit、PostToolUse 在宿主内由用户审阅信任。没有纯推理中插入提示的保证。
+- 入口是 Codex 侧栏或更多中的“预热管理”。原来的“启用后台”经“确认启用”后按实际额度工作。提醒开关 warmup_warning_configure，阈值 5 或 3。UserPromptSubmit、PostToolUse 在宿主内由用户审阅信任。没有纯推理中插入提示的保证。
 - 仅额度中断用 trigger="quota_stop"，正常做完后还要发的预输入用 trigger="after_recovery"。快捷启停用 warmup_rule_set_enabled，修改次数用 warmup_rule_set_mode，均核对版本。night_guard 只能单次。移除用 warmup_rule_remove，只处理点名的规则。
 - 只有用户明确同意当前账号所有主对话的自动续聊，才调用 warmup_auto_resume_configure(enabled=true,confirm_send=true)。需要 PostModelRequest 钩子。关闭不撤回已投入队列的消息。
 - 暂停后台用 warmup_pause。仅另行明确授权预热才启用额外的 gpt-5.6-luna 低推理请求，不能保证打开新窗口。登录启动单独控制。

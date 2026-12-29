@@ -284,7 +284,11 @@ def enable(store, resume_only=False):
         if window_keys(snap) == ('primary',):
             resume_only = True
         if not resume_only and not rpc.model_available():
-            raise RuntimeError("Requested gpt-5.6-luna is not available; no fallback")
+            # The original management button omits the mode. An explicit
+            # preheat request still fails if the named model is unavailable.
+            if resume_only is not None:
+                raise RuntimeError("Requested gpt-5.6-luna is not available; no fallback")
+            resume_only = True
     # Capture a real recovery BEFORE replacing the previous quota observation.
     # This also covers a window already used by another chat while paused.
     from resume import observed_recovery

@@ -22,6 +22,21 @@ class MetadataError(RuntimeError):
         self.rpc_code = code
 
 
+def _startup_reason(line):
+    """Classify locally. Never put helper stderr in an exception, log, or MCP result."""
+    line = line.casefold()
+    if any(x in line for x in ('failed to open state db', 'failed to initialize sqlite',
+                                'unable to open database file', 'database is locked')):
+        return 'helper_state_db'
+    if any(x in line for x in ('unknown feature', 'unexpected argument', 'unrecognized option')):
+        return 'helper_options'
+    if any(x in line for x in ('access is denied', 'permission denied', '(os error 5)', '拒绝访问')):
+        return 'helper_access'
+    if 'error loading config' in line or 'failed to load config' in line:
+        return 'helper_config'
+    return None
+
+
 def desktop_running():
     if os.name != 'nt':
         return False
@@ -134,16 +149,24 @@ class Rpc:
 
     def __enter__(self):
         self.cwd.mkdir(parents=True, exist_ok=True)
-        args = [str(executable()), "app-server"]
+        # Both the worker and the MCP app own their private pipe. No daemon
+        # selection or desktop session is needed for metadata.
+        args = [str(executable()), "--no-daemon", "app-server", "--stdio"]
         # These switches apply ONLY to this isolated helper, never desktop chats.
         for flag in ("apps", "plugins", "hooks", "memories", "multi_agent", "shell_tool",
                      "unified_exec", "browser_use", "computer_use", "image_generation", "skill_search"):
             args += ["--disable", flag]
         args += ["-c", "project_doc_max_bytes=0"]
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, cwd=self.cwd, env=environment(),
+                                     stderr=subprocess.PIPE, cwd=self.cwd, env=environment(),
                                      encoding="utf-8", errors="replace",
                                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        self._startup_error = None
+        def drain_errors():
+            for chunk in iter(lambda: self.proc.stderr.readline(4096), ''):
+                self._startup_error = _startup_reason(chunk) or self._startup_error
+        self._drain = threading.Thread(target=drain_errors, daemon=True)
+        self._drain.start()
         def reader():
             try:
                 for line in self.proc.stdout:
@@ -159,8 +182,12 @@ class Rpc:
         try:
             self.call("initialize", {"clientInfo": {"name": "codex_warmup", "version": "0.1.0"}})
             self.send({"method": "initialized", "params": {}})
-        except BaseException:
+        except BaseException as exc:
             self.__exit__(None, None, None)
+            if isinstance(exc, (RuntimeError, BrokenPipeError)) and not isinstance(exc, MetadataError):
+                exc.rpc_method = 'initialize'
+                exc.startup_reason = self._startup_error or 'helper_exit'
+                exc.exit_code = self.proc.returncode
             raise
         return self
 
@@ -301,3 +328,5 @@ class Rpc:
                 self.proc.wait(timeout=3)
         finally:
             self.proc.stdout.close()
+            self._drain.join(timeout=1)
+            self.proc.stderr.close()

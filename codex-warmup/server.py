@@ -21,8 +21,8 @@ from runtime import Rpc
 from diagnostics import failure, process_alive, public_error, record
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.6.6"
-UI_URI = "ui://codex-warmup/manage-v0-6-6"
+VERSION = "0.6.9"
+UI_URI = "ui://codex-warmup/manage-v" + VERSION.replace(".", "-")
 
 
 def icons():
@@ -53,7 +53,7 @@ def worker_script():
     return ROOT / "server.py"
 
 
-def launch(store):
+def launch(store, *, newly_enabled=False):
     now = int(time.time())
     with store.db() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -100,18 +100,33 @@ def launch(store):
     python = Path(sys.executable)
     if os.name == "nt" and python.with_name("pythonw.exe").is_file():
         python = python.with_name("pythonw.exe")
+    cmd = [str(python), "-B", str(worker_script()), "--data-dir", str(store.root), "worker"]
+    opts = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=store.root)
+    mode = 'independent'
+    flags = (subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS |
+             subprocess.CREATE_BREAKAWAY_FROM_JOB) if os.name == "nt" else 0
     try:
-        proc = subprocess.Popen([str(python), "-B", str(worker_script()), "--data-dir", str(store.root), "worker"],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                cwd=store.root,
-                                # DETACHED_PROCESS only detaches the console. A host job can
-                                # still kill it during MCP recycling unless we also break away.
-                                creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS |
-                                               subprocess.CREATE_BREAKAWAY_FROM_JOB) if os.name == "nt" else 0)
+        try:
+            proc = subprocess.Popen(cmd, **opts, creationflags=flags)
+        except OSError as denied:
+            # A managed host may require children to stay in its Windows job.
+            # Retry only a rejected CreateProcess, never a started worker.
+            if os.name != 'nt' or getattr(denied, 'winerror', None) != 5:
+                raise
+            proc = subprocess.Popen(cmd, **opts, creationflags=subprocess.CREATE_NO_WINDOW)
+            mode = 'hosted'
     except OSError as exc:
+        if newly_enabled:
+            # No process exists. Leave previously enabled supervisors alone.
+            with store.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute("DELETE FROM leases WHERE name='worker_launch' AND owner=?", (launch_id,)).rowcount:
+                    db.execute("UPDATE kv SET value='false' WHERE key='enabled'")
+                db.execute('COMMIT')
+        exc.startup_reason = 'worker_spawn'
         record(store, 'worker_launch_failed', failure(exc, 'launch'), 'worker_last_error')
         raise
-    record(store, 'worker_launched', {'worker_pid': proc.pid, 'version': VERSION, 'launch_id': launch_id}, 'worker_last_launch')
+    record(store, 'worker_launched', {'worker_pid': proc.pid, 'version': VERSION, 'launch_id': launch_id, 'mode': mode}, 'worker_last_launch')
     return {"started_pid": proc.pid}
 
 
@@ -189,7 +204,7 @@ def autostart(store, enabled):
 
 
 TOOLS = [
-    {"name": "warmup_manage", "title": "夜间续聊", "description": "从原生导航打开夜间续聊与预热管理页面，不发送模型请求。",
+    {"name": "warmup_manage", "title": "预热管理", "description": "从原生导航打开本地预热管理页面，不发送模型请求。",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
      "annotations": {"readOnlyHint": True, "openWorldHint": False, "destructiveHint": False},
      "icons": icons(),
@@ -224,7 +239,7 @@ TOOLS = [
     {"name": "warmup_warning_configure", "title": "设置低额度提醒", "description": "配置当前回合的低额度提示，阈值3%或5%，每周期每对话一次。不发聊天、不保存续聊规则，仍需用户审阅并信任插件Hook。",
      "inputSchema": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "threshold": {"type": "integer", "enum": [3, 5]}},
                      "required": ["enabled", "threshold"], "additionalProperties": False}},
-    {"name": "warmup_enable", "description": "经授权启用本地后台。夜间续聊用 resume_only=true，按用户规则续接原对话，无额外预热。旧模式还会用 gpt-5.6-luna low 预热。",
+    {"name": "warmup_enable", "description": "经授权启用后台，按已保存的规则续聊。预热只使用 gpt-5.6-luna low。仅有周额度或预热模型不可用时，默认不预热。仅授权续聊时传 resume_only=true。",
      "inputSchema": {"type": "object", "properties": {"confirm_quota_spend": {"type": "boolean"}, "resume_only": {"type": "boolean"}},
                      "required": ["confirm_quota_spend"], "additionalProperties": False}},
     {"name": "warmup_pause", "description": "暂停续聊与预热，后台当前操作结束后退出。不会中断桌面端其他对话。",
@@ -243,7 +258,7 @@ def tool(store, name, args, context=None):
         from quota_warning import configure
         return configure(store, args)
     if name in ("warmup_status", "warmup_manage"):
-        return store.status()
+        return {**store.status(), 'plugin_version': VERSION}
     if name == 'warmup_chats':
         query = args.get('query', '')
         if not isinstance(query, str) or len(query) > 120:
@@ -272,8 +287,9 @@ def tool(store, name, args, context=None):
         if (args.get("confirm_quota_spend") is not True or type(args.get('resume_only',False)) is not bool
                 or set(args) - {'confirm_quota_spend','resume_only'}):
             raise ValueError("Explicit authorization required")
-        enable(store, resume_only=args.get("resume_only", False))
-        return {**launch(store), "enabled": True}
+        newly_enabled = not store.get('enabled', False)
+        enable(store, resume_only=args.get("resume_only"))
+        return {**launch(store, newly_enabled=newly_enabled), "enabled": store.get('enabled', False)}
     if name == "warmup_pause":
         store.put("enabled", False)
         record(store, "pause_requested", context or {"transport": "internal", "source_hint": "unknown"})
@@ -336,14 +352,14 @@ def _mcp(store, supervisor):
                 if version not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                     version = "2025-11-25"
                 result = {"protocolVersion": version, "capabilities": {"tools": {}, "resources": {}},
-                          "serverInfo": {"name": "codex-warmup", "title": "夜间续聊", "version": VERSION, "icons": icons()}}
+                          "serverInfo": {"name": "codex-warmup", "title": "预热管理", "version": VERSION, "icons": icons()}}
                 initialized = True
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
                 result = {"tools": TOOLS}
             elif method == "resources/list":
-                result = {"resources": [{"uri": UI_URI, "name": "warmup-manager", "title": "夜间续聊",
+                result = {"resources": [{"uri": UI_URI, "name": "warmup-manager", "title": "预热管理",
                                          "mimeType": "text/html;profile=mcp-app"}]}
             elif method == "resources/templates/list":
                 result = {"resourceTemplates": []}
@@ -420,7 +436,10 @@ def main():
             from engine import valid
             if not valid(snapshot, int(time.time())) or snapshot.get("blocked"):
                 raise RuntimeError("Included quota unavailable")
-            if any(snapshot[k]["usedPercent"] >= 99.5 for k in ("primary", "secondary")):
+            from engine import window_keys
+            if window_keys(snapshot) == ('primary',):
+                raise RuntimeError("Only weekly quota available. Preheat probe disabled.")
+            if any(snapshot[k]["usedPercent"] >= 99.5 for k in window_keys(snapshot)):
                 raise RuntimeError("Included quota exhausted")
             if not rpc.model_available():
                 raise RuntimeError("Requested model unavailable")

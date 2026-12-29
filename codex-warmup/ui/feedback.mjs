@@ -1,3 +1,30 @@
+// A refresh is read-only. A paused scheduler's old reading must not replace
+// the new one on the very next status poll. Keep only a short-lived UI copy.
+export function createQuotaView() {
+  let preview, previousBinding;
+  return (value, snapshot, now=Date.now()/1000) => {
+    const saved=value.quota;
+    if(snapshot) {
+      preview=snapshot;
+      // An unverified pre-upgrade identity may still back the paused store.
+      previousBinding=saved?.account;
+    }
+    if(!preview) return value;
+    if(!Number.isFinite(preview.at)||Math.abs(now-preview.at)>120||
+       (!snapshot&&((saved?.account&&saved.account!==preview.account&&saved.account!==previousBinding)||saved?.at>=preview.at))){
+      preview=undefined;
+      return value;
+    }
+    const readable_quota={};
+    for(const key of ['primary','secondary']){
+      const w=preview[key];
+      if(typeof w?.usedPercent==='number'&&w.resetsAt)
+        readable_quota[w.windowDurationMins===10080?'secondary':key]={remaining_percent:100-w.usedPercent,resets_local:new Date(w.resetsAt*1000).toISOString()};
+    }
+    return {...value,quota:preview,readable_quota};
+  };
+}
+
 // A successful status poll is not evidence that a failed mutation succeeded.
 export function createFeedback() {
   let current = null;

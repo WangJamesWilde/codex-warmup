@@ -28,4 +28,4 @@ if ($Enable) {
 # Never echo chat titles, messages or local diagnostics into install logs.
 & $pluginPython -B -X utf8 (Join-Path $pluginSource 'server.py') status | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Plugin installed, but local status failed. Please check the data folder.' }
-Write-Output 'Codex Warmup 0.6.6 installed. Reload the plugin and review hooks, then use the night manager.'
+Write-Output 'Codex Warmup 0.6.9 installed. Reload the plugin and review hooks, then open the warmup manager.'

@@ -1,6 +1,38 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createFeedback, errorMessage} from './feedback.mjs';
+import {createFeedback, createQuotaView, errorMessage} from './feedback.mjs';
+
+const week={account:'A',at:1000,primary:{windowDurationMins:10080,usedPercent:42,resetsAt:5400}};
+test('single week refresh stays visible through polling without replacing the scheduler reading',()=>{
+  const show=createQuotaView();
+  const stored={enabled:false,quota:null};
+  assert.equal(show(stored,week,1000).readable_quota.secondary.remaining_percent,58);
+  assert.equal(show(stored,null,1015).quota,week);
+  assert.equal(stored.quota,null);
+  assert.equal(show(stored,null,1121),stored);
+});
+test('a pre-upgrade inactive binding cannot hide a new week-only reading',()=>{
+  const show=createQuotaView();
+  const old={enabled:false,quota:{account:'old-format',at:200}};
+  show(old,week,1000);
+  assert.equal(show(old,null,1015).quota,week);
+  const other={enabled:true,quota:{account:'B',at:950}};
+  assert.equal(show(other,null,1016),other);
+});
+test('a different binding or a newer worker reading discards the UI copy',()=>{
+  for(const quota of [{account:'B',at:900},{account:'A',at:1001}]){
+    const show=createQuotaView();
+    show({},week,1000);
+    assert.equal(show({quota},null,1015).quota,quota);
+    assert.equal(show({},null,1016).quota,undefined);
+  }
+});
+test('five-hour and weekly balances have separate labels',()=>{
+  const dual={...week,primary:{windowDurationMins:300,usedPercent:5,resetsAt:2000},secondary:week.primary};
+  const view=createQuotaView()({},dual,1000);
+  assert.equal(view.readable_quota.primary.remaining_percent,95);
+  assert.equal(view.readable_quota.secondary.remaining_percent,58);
+});
 
 test('status connection errors clear after actual status recovery',()=>{
   const f=createFeedback();

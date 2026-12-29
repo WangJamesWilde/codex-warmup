@@ -1,9 +1,9 @@
 import {App, applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
 import '@openai/mcp-extensions/app/styles.css';
-import {createFeedback, errorMessage} from './feedback.mjs';
+import {createFeedback, createQuotaView, errorMessage} from './feedback.mjs';
 
-const app = new App({name:'codex-warmup',version:'0.6.6'}, {availableDisplayModes:['fullscreen']});
+const app = new App({name:'codex-warmup',version:'0.6.9'}, {availableDisplayModes:['fullscreen']});
 new OpenAIExtensions(app);
 const $ = id => document.getElementById(id);
 let state = null;
@@ -17,13 +17,14 @@ let quickLoaded = false;
 let quickRequest = 0;
 const modeDrafts = new Map();
 const feedback = createFeedback();
+const quotaView = createQuotaView();
 const reasons = {
   checking:'正在检查额度', window_already_active:'窗口已经活跃，无需重复预热',
   waiting_for_included_quota:'额度不足，等待恢复', quota_unknown_or_stale:'额度信息不可用，等待刷新',
   waiting_for_observed_reset:'等待服务器确认额度恢复', stopped:'后台已停止', paused:'已暂停',
   attempted_once:'本周期已尝试一次预热', already_attempted_or_paused:'本周期已处理，未重复发送',
   warmup_model_unavailable:'Luna 暂不可用，保留待处理窗口', paused_account_changed:'登录账号变化，已自动暂停',
-  resume_only:'只开续聊，等待恢复', recheck_unavailable:'额度复查暂时失败，保留次数',
+  resume_only:'等待额度恢复', recheck_unavailable:'额度复查暂时失败，保留次数',
   enabled:'已启用后台', paused_by_user:'预热已暂停（旧记录未区分来源）',
   pause_requested:'已收到暂停请求（来源见诊断）', control_started:'正在处理控制操作',
   control_completed:'控制操作已完成', control_failed:'控制操作未完成', tool_failed:'接口操作失败（详情见诊断）',
@@ -61,8 +62,9 @@ function hostStyle(context){
   const insets=context?.safeAreaInsets;
   if(insets){document.documentElement.style.setProperty('--safe-top',`${insets.top||0}px`);document.documentElement.style.setProperty('--safe-bottom',`${insets.bottom||0}px`);}
 }
-function render(value){
+function render(value,snapshot){
   if(!value||typeof value.enabled!=='boolean') return;
+  value=quotaView(value,snapshot);
   state=value;
   const diagnosis=value.diagnostics;
   const age=value.worker?.heartbeat?Math.max(0,Math.floor(Date.now()/1000-value.worker.heartbeat)):Infinity;
@@ -75,7 +77,6 @@ function render(value){
   $('enabled').title=value.enabled?'后台开关已开启；此处显示实际进程和心跳状态':'后台开关已关闭，不会自动恢复';
   $('toggle').textContent=value.enabled?'暂停后台':'启用后台';
   $('toggle').disabled=busy;
-  $('service-mode').textContent=!value.enabled?'尚未启用':value.resume_only?'只开续聊':'续聊 + Luna 预热';
   $('autostart').textContent=value.login_autostart?'已开启':'未开启';
   const warning=value.low_quota_warning||{enabled:true,threshold:5};
   $('warning-threshold').value=String(warning.threshold);
@@ -85,11 +86,16 @@ function render(value){
   $('auto-resume-toggle').disabled=busy;
   const autoCounts=value.auto_quota_diagnostics?.events||{};
   $('auto-resume-note').textContent=`本地观察：待核对 ${autoCounts.pending||0} · 已登记 ${autoCounts.armed||0} · 保留原规则 ${autoCounts.existing_rule_preserved||0}。观察失败不等于额度中断；未开启或未信任钩子时不会登记。`;
-  const weeklyOnly=value.quota?.primary?.windowDurationMins===10080&&!value.quota?.secondary;
+  const fresh=Number.isFinite(value.quota?.at)&&Math.abs(Date.now()/1000-value.quota.at)<=120;
+  const weeklyOnly=fresh&&value.quota?.primary?.windowDurationMins===10080&&!value.quota?.secondary;
+  $('weekly-note').hidden=!weeklyOnly;
+  $('preheat-setting').hidden=weeklyOnly;
+  $('preheat-model').textContent=value.enabled&&value.resume_only?'未启用':'GPT-5.6 Luna · 轻度';
+  $('warning-note').textContent=weeklyOnly?'本周额度快用完时，提醒当前对话保存进度。':'额度快用完时，提醒当前对话保存进度。';
   $('primary').closest('.card').hidden=weeklyOnly;
   $('secondary').closest('.card').style.gridColumn=weeklyOnly?'1 / -1':'';
   for(const key of ['primary','secondary']){
-    const quota=weeklyOnly&&key==='secondary'?(value.readable_quota?.secondary||value.readable_quota?.primary):value.readable_quota?.[key];
+    const quota=fresh&&(weeklyOnly&&key==='secondary'?(value.readable_quota?.secondary||value.readable_quota?.primary):value.readable_quota?.[key]);
     $(key).textContent=quota?String(Math.round(quota.remaining_percent*10)/10):'—';
     $(key+'-bar').value=quota?Math.max(0,Math.min(100,quota.remaining_percent)):0;
     $(key+'-reset').textContent=quota?`下次重置：${new Date(quota.resets_local).toLocaleString('zh-CN',{hour12:false})}`:'等待服务器额度信息';
@@ -97,6 +103,8 @@ function render(value){
   const healthNotes={paused:'后台已暂停，不会预热或续聊',starting:'后台正在启动',process_exited:'后台进程已退出；不能仅凭旧心跳判断正常',
     stopped:'后台已停止',missing:'尚无后台心跳',stale:'后台心跳已过期，需检查诊断',unknown:'后台健康状态尚未确认'};
   $('health').textContent=healthNotes[healthState]||(reasons[value.worker?.state]||'等待下一次检查');
+  if(healthState==='healthy'&&diagnosis?.last_launch?.mode==='hosted')
+    $('health').textContent+=' · 后台跟随 Codex 运行，请保持应用开启';
   $('health-dot').className=`dot ${healthState==='healthy'?'':'warn'}`;
   const diagLines=[];
   if(diagnosis){
@@ -293,11 +301,7 @@ async function action(run){
   document.querySelectorAll('[data-rule-toggle]').forEach(button=>button.disabled=true);
   try{
     const extra=await run();const value=await call('warmup_status');
-    if(extra?.snapshot){
-      value.quota=extra.snapshot;value.readable_quota={};
-      for(const key of ['primary','secondary']){const w=extra.snapshot[key];if(typeof w?.usedPercent==='number'&&w.resetsAt)value.readable_quota[key]={remaining_percent:100-w.usedPercent,resets_local:new Date(w.resetsAt*1000).toISOString()};}
-    }
-    render(value);
+    render(value,extra?.snapshot);
   }
   catch(e){error(e.message||'连接失败，请稍后刷新。');}
   finally{busy=false;$('toggle').disabled=!state;$('refresh').disabled=false;$('warning-toggle').disabled=!state;$('warning-threshold').disabled=false;$('auto-resume-toggle').disabled=!state;document.querySelectorAll('[data-rule-toggle]').forEach(button=>button.disabled=false);}
@@ -311,9 +315,7 @@ $('auto-resume-toggle').onclick=()=>action(()=>call('warmup_auto_resume_configur
   enabled:!state?.auto_quota_resume?.enabled,confirm_send:true}));
 $('toggle').onclick=()=>state?.enabled?action(()=>call('warmup_pause')):($('confirm').hidden=false);
 $('cancel-enable').onclick=()=>{$('confirm').hidden=true;};
-const startWorker=resume_only=>action(async()=>{$('confirm').hidden=true;await call('warmup_enable',{confirm_quota_spend:true,resume_only});});
-$('confirm-enable').onclick=()=>startWorker(true);
-$('enable-preheat').onclick=()=>startWorker(false);
+$('confirm-enable').onclick=()=>action(async()=>{$('confirm').hidden=true;await call('warmup_enable',{confirm_quota_spend:true});});
 $('add-rule').onclick=()=>openEditor();
 $('cancel-rule').onclick=()=>{$('editor').hidden=true;};
 $('search-chats').onclick=()=>loadChats();
@@ -348,14 +350,7 @@ const timer=setInterval(async()=>{
     // Retry only the read-only quota query, at most once a minute. Never replay a mutation.
     if(retry)try{fresh=await call(retry);}catch{}
     const value=await call('warmup_status');
-    if(fresh?.snapshot){
-      value.quota=fresh.snapshot;value.readable_quota={};
-      for(const key of ['primary','secondary']){
-        const w=fresh.snapshot[key];
-        if(typeof w?.usedPercent==='number'&&w.resetsAt)value.readable_quota[key]={remaining_percent:100-w.usedPercent,resets_local:new Date(w.resetsAt*1000).toISOString()};
-      }
-    }
-    render(value);
+    if(!busy)render(value,fresh?.snapshot);
   }catch{}
   finally{polling=false;}
 },15000);
